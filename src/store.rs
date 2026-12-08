@@ -147,7 +147,12 @@ impl Store {
             .unwrap_or_else(|poison| poison.into_inner());
         self.inner.closed.store(true, Ordering::Release);
         let db = self.lock_db().take();
-        drop(db);
+        if let Some(db) = db {
+            if self.inner.wal && !self.inner.read_only && !self.inner.memory {
+                let _ = db.flush_wal(true);
+            }
+            drop(db);
+        }
         let _ = self.inner.closed_rx.send(true);
         let _suspended = self
             .inner

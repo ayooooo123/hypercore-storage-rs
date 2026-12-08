@@ -384,10 +384,10 @@ mod imp {
             } else {
                 12 * 1024 * 1024
             });
-            // Match stock RocksDB's default (`use_fsync = false`, `WriteOptions::sync = false`):
-            // routine cache flushes write through the OS page cache without per-flush
-            // `F_FULLFSYNC` NVMe stalls; explicit `flush_wal(true)` on suspend/close still syncs.
-            configure_sync_on_flush(&mut db, wal, false)?;
+            // Durable stores (`wal: true`) must sync SST/blob outputs, directory entries,
+            // and MANIFEST before unlinking superseded recovery files; limit relaxed ordering
+            // to explicit re-fetchable cache mode (`wal: false`).
+            configure_sync_on_flush(&mut db, wal, wal)?;
             let cf_id = db
                 .cf_id(COLUMN_FAMILY)
                 .map_err(|e| Error::Rocks(e.to_string()))?;
