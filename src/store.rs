@@ -139,6 +139,12 @@ impl Store {
         self.inner.closed.load(Ordering::Acquire)
     }
 
+    /// Closes the store on a best-effort basis, attempting to flush and sync the WAL on
+    /// durable writable disk stores, and wakes any suspended or closed waiters.
+    ///
+    /// If the final `flush_wal(true)` fails, the error is logged to stderr with the store
+    /// path and the store still closes. Callers that need a fallible durable close must
+    /// call [`Store::flush`] before calling `close`.
     pub fn close(&self) {
         let _access = self
             .inner
@@ -147,7 +153,19 @@ impl Store {
             .unwrap_or_else(|poison| poison.into_inner());
         self.inner.closed.store(true, Ordering::Release);
         let db = self.lock_db().take();
-        drop(db);
+        if let Some(db) = db {
+            if self.inner.wal
+                && !self.inner.read_only
+                && !self.inner.memory
+                && let Err(err) = db.flush_wal(true)
+            {
+                eprintln!(
+                    "hypercore-storage: WAL sync failed during Store::close({}): {err}",
+                    self.inner.db_path.display()
+                );
+            }
+            drop(db);
+        }
         let _ = self.inner.closed_rx.send(true);
         let _suspended = self
             .inner

@@ -15,6 +15,7 @@ name = "hypercore_storage"
 default = ["tinyrocks-backend"]
 rocksdb-backend = ["dep:rocksdb"]
 tinyrocks-backend = ["dep:tinyrocks"]
+fault-injection = ["tinyrocks?/fault-injection"]
 
 [dependencies]
 bytes = "1"
@@ -33,5 +34,9 @@ hyperschema-rs = { path = "../hyperschema-rs" }
 
 [dev-dependencies]
 tempfile = "3"
+
+[[test]]
+name = "durability_boundaries"
+required-features = ["fault-injection"]
 
 [workspace]

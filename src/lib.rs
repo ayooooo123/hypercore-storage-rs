@@ -21,6 +21,8 @@
 #![forbid(unsafe_code)]
 
 mod db;
+#[cfg(any(test, feature = "fault-injection"))]
+pub mod durability_hook;
 mod store;
 mod tree_cache;
 
