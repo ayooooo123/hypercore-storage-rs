@@ -15,7 +15,7 @@ name = "hypercore_storage"
 default = ["tinyrocks-backend"]
 rocksdb-backend = ["dep:rocksdb"]
 tinyrocks-backend = ["dep:tinyrocks"]
-fault-injection = []
+fault-injection = ["tinyrocks?/fault-injection"]
 
 [dependencies]
 bytes = "1"

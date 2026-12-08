@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Backend durability boundary observed or faulted by [`install_hook`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendEvent {
-    ConfigureSyncOnFlush { wal: bool, sync_on_flush: bool },
     WriteBatch,
     FlushWal { sync: bool },
     Flush,

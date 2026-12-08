@@ -26,9 +26,20 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/hyperschema-rs
           path: hyperschema-rs
+      - name: Resolve sibling tinyrocks-rs ref
+        id: tinyrocks_ref
+        working-directory: .
+        run: |
+          BRANCH="${{ github.head_ref }}"
+          if [ -n "$BRANCH" ] && git ls-remote --exit-code --heads "https://github.com/${{ github.repository_owner }}/tinyrocks-rs.git" "refs/heads/$BRANCH" >/dev/null 2>&1; then
+            echo "ref=$BRANCH" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=main" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/tinyrocks-rs
+          ref: ${{ steps.tinyrocks_ref.outputs.ref }}
           path: tinyrocks-rs
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -38,6 +49,16 @@ jobs:
           node-version: 22
       - run: for d in tests/js fixtures/gen; do [ -f $d/package.json ] && (cd $d && npm ci); done; true
       - run: cargo fmt --check
+      - name: Verify fault-injection is not enabled in default/normal builds
+        run: |
+          if cargo tree --edges normal -f "{p} [{f}]" | grep -F "fault-injection"; then
+            echo "ERROR: fault-injection feature must not be enabled in normal tinyrocks-backend builds"
+            exit 1
+          fi
+          if cargo tree --edges normal --no-default-features --features rocksdb-backend -f "{p} [{f}]" | grep -F "fault-injection"; then
+            echo "ERROR: fault-injection feature must not be enabled in normal rocksdb-backend builds"
+            exit 1
+          fi
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --features fault-injection --all-targets -- -D warnings
       - run: cargo test -- --include-ignored

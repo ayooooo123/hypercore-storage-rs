@@ -237,7 +237,7 @@ fn read_only_refuses_writes_and_delete_core_clears_rows() {
     });
     tx.put_group_update(0, 77, &[1; 32]);
     storage.flush(tx).unwrap();
-    store.close();
+    store.close().unwrap();
 
     let read_only = Store::open_read_only(dir.path()).unwrap();
     let mut tx = read_only
@@ -447,11 +447,11 @@ fn cached_multi_get_tracks_commits_and_close() {
     tx.delete_tree_range(0, 3);
     storage.flush(tx).unwrap();
     assert_eq!(storage.get_tree_node(1).unwrap(), None);
-    store.close();
+    store.close().unwrap();
     let reopened = Store::open(dir.path()).unwrap();
     let storage = reopened.resume_core(&discovery_key(1)).unwrap().unwrap();
     assert_eq!(storage.missing_tree_nodes([9, 1]).unwrap(), 2);
-    reopened.close();
+    reopened.close().unwrap();
     assert!(matches!(
         storage.get_tree_node(1),
         Err(hypercore_storage::Error::Closed)
@@ -482,7 +482,7 @@ fn write_waits_for_resume_and_survives_reopen() {
         [7; 32]
     );
     writer.join().unwrap();
-    store.close();
+    store.close().unwrap();
     drop(store);
 
     let reopened = Store::open(dir.path()).unwrap();
@@ -523,7 +523,7 @@ fn close_wakes_suspended_access_with_closed() {
         done_tx.send(waiting.seed()).unwrap();
     });
     assert!(done_rx.recv_timeout(Duration::from_millis(50)).is_err());
-    store.close();
+    store.close().unwrap();
     assert!(matches!(
         done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
         Err(hypercore_storage::Error::Closed)

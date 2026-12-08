@@ -9,6 +9,12 @@ use crate::Result;
 /// The single non-default column family (`index.js:13`).
 pub const COLUMN_FAMILY: &str = "corestore";
 
+/// Per-batch WAL fsync policy. Matches JS `hypercore-storage` / `rocksdb-native`
+/// (`WriteOptions::sync = false`): ordinary transaction flushes reach the WAL in the OS
+/// page cache while explicit sync points (`flush_wal(true)`, `flush`, `compact`, `suspend`,
+/// `close`) perform durable fsyncs. Toggle here to enforce per-transaction WAL fsyncs.
+const SYNC_ON_WRITE_BATCH: bool = false;
+
 /// Backend-agnostic write batch operations for the `corestore` column family.
 #[derive(Default)]
 pub(crate) struct Batch {
@@ -52,7 +58,7 @@ mod imp {
         IteratorMode, Options, ReadOptions, WriteBatch, WriteBufferManager, WriteOptions,
     };
 
-    use super::{Batch, BatchOp, COLUMN_FAMILY};
+    use super::{Batch, BatchOp, COLUMN_FAMILY, SYNC_ON_WRITE_BATCH};
     use crate::{Error, Result};
 
     const MIB: usize = 1024 * 1024;
@@ -129,6 +135,7 @@ mod imp {
             .map_err(|e| Error::Rocks(e.to_string()))?;
             let mut write_options = WriteOptions::default();
             write_options.disable_wal(!wal);
+            write_options.set_sync(SYNC_ON_WRITE_BATCH && wal);
             Ok(Self { db, write_options })
         }
 
@@ -359,13 +366,14 @@ mod imp {
 
     use tinyrocks::{Db, ScanDirection, WriteBatch};
 
-    use super::{Batch, BatchOp, COLUMN_FAMILY};
+    use super::{Batch, BatchOp, COLUMN_FAMILY, SYNC_ON_WRITE_BATCH};
     use crate::{Error, Result};
 
     pub(crate) struct Backend {
         db: RwLock<Db>,
         cf_id: u32,
         disable_wal: bool,
+        sync_on_write: bool,
     }
 
     impl Backend {
@@ -387,7 +395,7 @@ mod imp {
             // Durable stores (`wal: true`) must sync SST/blob outputs, directory entries,
             // and MANIFEST before unlinking superseded recovery files; limit relaxed ordering
             // to explicit re-fetchable cache mode (`wal: false`).
-            configure_sync_on_flush(&mut db, wal, wal)?;
+            db.set_sync_on_flush(wal);
             let cf_id = db
                 .cf_id(COLUMN_FAMILY)
                 .map_err(|e| Error::Rocks(e.to_string()))?;
@@ -395,6 +403,7 @@ mod imp {
                 db: RwLock::new(db),
                 cf_id,
                 disable_wal: !wal,
+                sync_on_write: SYNC_ON_WRITE_BATCH && wal,
             })
         }
 
@@ -460,11 +469,14 @@ mod imp {
                     BatchOp::DeleteRange(s, e) => tb.delete_range_cf(self.cf_id, &s, &e),
                 }
             }
-            self.db
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .write_batch(&tb, self.disable_wal)
-                .map_err(|e| Error::Rocks(e.to_string()))
+            let mut db = self.db.write().unwrap_or_else(|e| e.into_inner());
+            db.write_batch(&tb, self.disable_wal)
+                .map_err(|e| Error::Rocks(e.to_string()))?;
+            if self.sync_on_write {
+                db.flush_wal(true)
+                    .map_err(|e| Error::Rocks(e.to_string()))?;
+            }
+            Ok(())
         }
 
         pub(crate) fn flush_wal(&self, sync: bool) -> Result<()> {
@@ -518,16 +530,6 @@ mod imp {
                 .set_blob_file_size(bytes);
             Ok(())
         }
-    }
-    fn configure_sync_on_flush(db: &mut Db, wal: bool, sync_on_flush: bool) -> Result<()> {
-        db.set_sync_on_flush(sync_on_flush);
-        #[cfg(any(test, feature = "fault-injection"))]
-        crate::durability_hook::intercept(
-            crate::durability_hook::BackendEvent::ConfigureSyncOnFlush { wal, sync_on_flush },
-        )?;
-        #[cfg(not(any(test, feature = "fault-injection")))]
-        let _ = wal;
-        Ok(())
     }
 }
 

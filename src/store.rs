@@ -139,7 +139,9 @@ impl Store {
         self.inner.closed.load(Ordering::Acquire)
     }
 
-    pub fn close(&self) {
+    /// Closes the store, flushing and syncing the WAL on durable writable disk stores,
+    /// wakes any suspended or closed waiters, and returns any WAL sync error.
+    pub fn close(&self) -> Result<()> {
         let _access = self
             .inner
             .access_gate
@@ -147,12 +149,17 @@ impl Store {
             .unwrap_or_else(|poison| poison.into_inner());
         self.inner.closed.store(true, Ordering::Release);
         let db = self.lock_db().take();
-        if let Some(db) = db {
-            if self.inner.wal && !self.inner.read_only && !self.inner.memory {
-                let _ = db.flush_wal(true);
-            }
+        let sync_result = if let Some(db) = db {
+            let res = if self.inner.wal && !self.inner.read_only && !self.inner.memory {
+                db.flush_wal(true)
+            } else {
+                Ok(())
+            };
             drop(db);
-        }
+            res
+        } else {
+            Ok(())
+        };
         let _ = self.inner.closed_rx.send(true);
         let _suspended = self
             .inner
@@ -160,6 +167,7 @@ impl Store {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         self.inner.resumed.notify_all();
+        sync_result
     }
 
     /// A receiver that flips to `true` once [`Store::close`] has run.
@@ -1324,7 +1332,7 @@ mod tests {
         assert!(storage.get_block(31).unwrap().is_some());
         // rust-rocksdb creates the empty directory before passing the path to MemEnv.
         assert_eq!(std::fs::read_dir(path.join("db")).unwrap().count(), 0);
-        store.close();
+        store.close().unwrap();
         drop(storage);
         drop(store);
         let reopened = Store::open_with_options(&path, options).unwrap();
@@ -1511,7 +1519,7 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         store.suspend().unwrap();
         let reopened = Store::open(dir.path()).unwrap();
-        reopened.close();
+        reopened.close().unwrap();
         store.resume().unwrap();
         assert_eq!(store.head().unwrap(), StoreHead::default());
     }
