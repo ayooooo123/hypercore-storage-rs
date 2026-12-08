@@ -283,6 +283,10 @@ mod imp {
             Ok(())
         }
 
+        pub(crate) fn cancel_compaction(&self) {
+            self.db.cancel_all_background_work(false);
+        }
+
         #[cfg(test)]
         pub(crate) fn open_with_stats(path: &Path) -> Result<(DB, Options)> {
             let mut options = Options::default();
@@ -355,7 +359,6 @@ mod imp {
 #[cfg(feature = "tinyrocks-backend")]
 mod imp {
     use std::path::Path;
-    use std::sync::RwLock;
 
     use tinyrocks::{Db, ScanDirection, WriteBatch};
 
@@ -363,14 +366,14 @@ mod imp {
     use crate::{Error, Result};
 
     pub(crate) struct Backend {
-        db: RwLock<Db>,
+        db: Db,
         cf_id: u32,
         disable_wal: bool,
     }
 
     impl Backend {
         pub(crate) fn open(path: &Path, read_only: bool, memory: bool, wal: bool) -> Result<Self> {
-            let mut db = if memory {
+            let db = if memory {
                 // Match rust-rocksdb MemEnv behavior (creates empty directory, writes no files).
                 std::fs::create_dir_all(path)?;
                 Db::open_memory(&[COLUMN_FAMILY]).map_err(|e| Error::Rocks(e.to_string()))?
@@ -394,7 +397,7 @@ mod imp {
                 .cf_id(COLUMN_FAMILY)
                 .map_err(|e| Error::Rocks(e.to_string()))?;
             Ok(Self {
-                db: RwLock::new(db),
+                db,
                 cf_id,
                 disable_wal: !wal,
             })
@@ -402,29 +405,19 @@ mod imp {
 
         pub(crate) fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
             self.db
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
                 .get_cf(COLUMN_FAMILY, key)
                 .map_err(|e| Error::Rocks(e.to_string()))
         }
 
         pub(crate) fn multi_get(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
-            let guard = self.db.read().unwrap_or_else(|e| e.into_inner());
-            let mut out = Vec::with_capacity(keys.len());
-            for key in keys {
-                out.push(
-                    guard
-                        .get_cf(COLUMN_FAMILY, key)
-                        .map_err(|e| Error::Rocks(e.to_string()))?,
-                );
-            }
-            Ok(out)
+            let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+            self.db
+                .multi_get_cf(COLUMN_FAMILY, &key_refs)
+                .map_err(|e| Error::Rocks(e.to_string()))
         }
 
         pub(crate) fn range(&self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
             self.db
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
                 .scan_cf(
                     COLUMN_FAMILY,
                     Some(start),
@@ -440,8 +433,6 @@ mod imp {
             end: &[u8],
         ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
             self.db
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
                 .scan_cf(
                     COLUMN_FAMILY,
                     Some(start),
@@ -463,8 +454,6 @@ mod imp {
                 }
             }
             self.db
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
                 .write_batch(&tb, self.disable_wal)
                 .map_err(|e| Error::Rocks(e.to_string()))
         }
@@ -475,8 +464,6 @@ mod imp {
                 sync,
             })?;
             self.db
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
                 .flush_wal(sync)
                 .map_err(|e| Error::Rocks(e.to_string()))
         }
@@ -485,8 +472,6 @@ mod imp {
             #[cfg(any(test, feature = "fault-injection"))]
             crate::durability_hook::intercept(crate::durability_hook::BackendEvent::Flush)?;
             self.db
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
                 .flush_cf(COLUMN_FAMILY)
                 .map_err(|e| Error::Rocks(e.to_string()))
         }
@@ -497,27 +482,24 @@ mod imp {
                 relocate_blobs,
             })?;
             self.db
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
                 .compact_cf(COLUMN_FAMILY, relocate_blobs)
                 .map_err(|e| Error::Rocks(e.to_string()))
+        }
+
+        pub(crate) fn cancel_compaction(&self) {
+            self.db.cancel_compaction();
         }
 
         #[cfg(test)]
         pub(crate) fn live_blob_file_size(&self) -> Result<u64> {
             self.db
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
                 .live_blob_file_size(COLUMN_FAMILY)
                 .map_err(|e| Error::Rocks(e.to_string()))
         }
 
         #[cfg(test)]
         pub(crate) fn set_test_blob_file_size(&self, bytes: u64) -> Result<()> {
-            self.db
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .set_blob_file_size(bytes);
+            self.db.set_blob_file_size(bytes);
             Ok(())
         }
     }
