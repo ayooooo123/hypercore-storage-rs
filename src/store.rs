@@ -139,9 +139,13 @@ impl Store {
         self.inner.closed.load(Ordering::Acquire)
     }
 
-    /// Closes the store, flushing and syncing the WAL on durable writable disk stores,
-    /// wakes any suspended or closed waiters, and returns any WAL sync error.
-    pub fn close(&self) -> Result<()> {
+    /// Closes the store on a best-effort basis, attempting to flush and sync the WAL on
+    /// durable writable disk stores, and wakes any suspended or closed waiters.
+    ///
+    /// If the final `flush_wal(true)` fails, the error is logged to stderr with the store
+    /// path and the store still closes. Callers that need a fallible durable close must
+    /// call [`Store::flush`] before calling `close`.
+    pub fn close(&self) {
         let _access = self
             .inner
             .access_gate
@@ -149,17 +153,19 @@ impl Store {
             .unwrap_or_else(|poison| poison.into_inner());
         self.inner.closed.store(true, Ordering::Release);
         let db = self.lock_db().take();
-        let sync_result = if let Some(db) = db {
-            let res = if self.inner.wal && !self.inner.read_only && !self.inner.memory {
-                db.flush_wal(true)
-            } else {
-                Ok(())
-            };
+        if let Some(db) = db {
+            if self.inner.wal
+                && !self.inner.read_only
+                && !self.inner.memory
+                && let Err(err) = db.flush_wal(true)
+            {
+                eprintln!(
+                    "hypercore-storage: WAL sync failed during Store::close({}): {err}",
+                    self.inner.db_path.display()
+                );
+            }
             drop(db);
-            res
-        } else {
-            Ok(())
-        };
+        }
         let _ = self.inner.closed_rx.send(true);
         let _suspended = self
             .inner
@@ -167,7 +173,6 @@ impl Store {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         self.inner.resumed.notify_all();
-        sync_result
     }
 
     /// A receiver that flips to `true` once [`Store::close`] has run.
@@ -1332,7 +1337,7 @@ mod tests {
         assert!(storage.get_block(31).unwrap().is_some());
         // rust-rocksdb creates the empty directory before passing the path to MemEnv.
         assert_eq!(std::fs::read_dir(path.join("db")).unwrap().count(), 0);
-        store.close().unwrap();
+        store.close();
         drop(storage);
         drop(store);
         let reopened = Store::open_with_options(&path, options).unwrap();
@@ -1519,7 +1524,7 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         store.suspend().unwrap();
         let reopened = Store::open(dir.path()).unwrap();
-        reopened.close().unwrap();
+        reopened.close();
         store.resume().unwrap();
         assert_eq!(store.head().unwrap(), StoreHead::default());
     }

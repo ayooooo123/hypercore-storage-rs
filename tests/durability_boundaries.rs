@@ -4,10 +4,12 @@
 //! - Under `tinyrocks-backend`, injects real file/sync/dir/unlink faults through
 //!   `tinyrocks::fault_injection` beneath `Store`, verifying physical sync-before-unlink
 //!   ordering, power-loss crash-image replay, write poisoning after real WAL sync failure,
-//!   and `Store::close()` surfacing real WAL `sync_data` failures while waking waiters.
-//! - Under both `tinyrocks-backend` and `rocksdb-backend`, verifies `Store::close()` error
-//!   propagation, `Store::suspend()` error handling, and `CoreStorage::flush()` / `Store::compact()`
-//!   fault boundaries via `durability_hook`.
+//!   fallible `Store::flush()` error propagation, and best-effort `Store::close()` syncing
+//!   WAL and waking waiters.
+//! - Under both `tinyrocks-backend` and `rocksdb-backend`, verifies `Store::flush()` and
+//!   `Store::suspend()` error propagation, best-effort `Store::close()` WAL sync and waiter
+//!   wakeups, and `CoreStorage::flush()` / `Store::compact()` fault boundaries via
+//!   `durability_hook`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -184,7 +186,7 @@ mod tinyrocks_real_io {
             expected_len,
             "crash image {label} lost head length"
         );
-        reopened.close().expect("close crash reopen");
+        reopened.close();
     }
 
     #[test]
@@ -294,7 +296,7 @@ mod tinyrocks_real_io {
                 3,
             );
         }
-        store.close().expect("close durable store");
+        store.close();
 
         // 2. Explicit wal=false cache store keeps relaxed flush ordering (no per-flush sync_data).
         let cache_dir = tempdir().expect("cache tempdir");
@@ -327,12 +329,13 @@ mod tinyrocks_real_io {
             0,
             "explicit wal=false cache store should skip per-flush fsyncs"
         );
-        cache.close().expect("close cache store");
+        cache.close();
     }
 
     #[test]
-    fn bug1_store_close_surfaces_real_wal_sync_error_and_wakes_waiters() {
-        // 1. Clean close must call real WAL SyncData and survive a power-loss image replay.
+    fn bug1_store_flush_boundary_and_best_effort_close_sync_wal() {
+        // 1. Clean close invokes real WAL SyncData on best-effort shutdown and survives a
+        //    power-loss image replay.
         let dir = tempdir().expect("tempdir");
         let store = Store::open(dir.path()).expect("open");
         let create = make_core(12);
@@ -362,7 +365,7 @@ mod tinyrocks_real_io {
                 m.borrow_mut().on_event(ev);
                 IoFault::Continue
             });
-            store.close().expect("clean Store::close must succeed");
+            store.close();
         }
         assert!(
             *wal_synced.borrow(),
@@ -379,8 +382,9 @@ mod tinyrocks_real_io {
         );
         drop(store);
 
-        // 2. Real WAL SyncData failure during Store::close must return Err, mark the store
-        //    closed, and still notify closed() subscribers.
+        // 2. Callers needing a fallible durable close use Store::flush() first: a real WAL
+        //    SyncData failure during flush must return Err and poison subsequent writes, and
+        //    best-effort Store::close must still mark the store closed and notify waiters.
         let err_dir = tempdir().expect("err tempdir");
         let err_store = Store::open(err_dir.path()).expect("open err store");
         let mut closed_rx = err_store.closed();
@@ -389,19 +393,26 @@ mod tinyrocks_real_io {
         etx.put_block(0, Bytes::from_static(b"fail-close"));
         err_core.flush(etx).expect("flush etx");
 
-        let close_res = {
+        let flush_res = {
             let _guard = install_io_hook(|ev| {
                 if ev.op == IoOp::SyncData && ev.target == IoTarget::Wal {
                     return IoFault::Fail(ErrorKind::Other);
                 }
                 IoFault::Continue
             });
-            err_store.close()
+            err_store.flush()
         };
         assert!(
-            close_res.is_err(),
-            "Store::close must return Err when WAL sync_data fails"
+            flush_res.is_err(),
+            "Store::flush() must return Err when outgoing WAL sync_data fails"
         );
+        let mut post_fail_tx = err_core.write();
+        post_fail_tx.put_block(1, Bytes::from_static(b"must-not-land"));
+        assert!(
+            err_core.flush(post_fail_tx).is_err(),
+            "Store must reject writes after Store::flush() WAL sync failure until reopen"
+        );
+        err_store.close();
         assert!(
             err_store.is_closed(),
             "Store must be marked closed even on sync error"
@@ -455,8 +466,9 @@ mod tinyrocks_real_io {
             "Store must reject writes after a real WAL sync failure until reopen"
         );
 
-        // Close also surfaces the poisoned sync state and releases the lock for reopen.
-        assert!(store.close().is_err());
+        // Fallible Store::flush() still reports the poisoned state; close releases the lock.
+        assert!(store.flush().is_err());
+        store.close();
         drop(store);
 
         // Fresh reopen recovers tx1 cleanly and never saw tx2.
@@ -467,7 +479,7 @@ mod tinyrocks_real_io {
             Some(vec![0x55u8; 8192].as_slice())
         );
         assert_eq!(core.get_block(1).expect("block 1"), None);
-        reopened.close().expect("close reopened");
+        reopened.close();
     }
 
     #[test]
@@ -509,7 +521,8 @@ mod tinyrocks_real_io {
             !*unlinked_wal.borrow(),
             "suspend must not unlink old WAL when MANIFEST sync fails"
         );
-        assert!(store.close().is_err());
+        assert!(store.flush().is_err());
+        store.close();
         drop(store);
 
         let reopened = Store::open(dir.path()).expect("reopen after failed suspend flush");
@@ -518,12 +531,12 @@ mod tinyrocks_real_io {
             core.get_block(0).expect("block 0").as_deref(),
             Some(vec![0x77u8; 8192].as_slice())
         );
-        reopened.close().expect("close reopened");
+        reopened.close();
     }
 }
 
 #[test]
-fn adapter_close_returns_flush_wal_error_and_wakes_suspended_waiters() {
+fn adapter_flush_surfaces_errors_and_close_syncs_and_wakes_waiters() {
     let dir = tempdir().expect("tempdir");
     let store = Arc::new(Store::open(dir.path()).expect("open"));
     let create = make_core(1);
@@ -541,18 +554,37 @@ fn adapter_close_returns_flush_wal_error_and_wakes_suspended_waiters() {
     });
     core.flush(tx).expect("flush tx");
 
-    let close_res = {
+    let flush_res = {
         let _guard = install_hook(|ev| {
+            if matches!(ev, BackendEvent::Flush) {
+                return FaultAction::Fail;
+            }
+            FaultAction::Continue
+        });
+        store.flush()
+    };
+    assert!(
+        flush_res.is_err(),
+        "Store::flush() must return flush errors"
+    );
+
+    let close_events: Rc<RefCell<Vec<BackendEvent>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let evs = Rc::clone(&close_events);
+        let _guard = install_hook(move |ev| {
+            evs.borrow_mut().push(ev.clone());
             if matches!(ev, BackendEvent::FlushWal { sync: true }) {
                 return FaultAction::Fail;
             }
             FaultAction::Continue
         });
-        store.close()
-    };
+        store.close();
+    }
     assert!(
-        close_res.is_err(),
-        "Store::close must return flush_wal(true) errors"
+        close_events
+            .borrow()
+            .contains(&BackendEvent::FlushWal { sync: true }),
+        "Store::close must invoke flush_wal(true) on durable writable stores"
     );
     assert!(store.is_closed());
     drop(store);
@@ -574,7 +606,7 @@ fn adapter_close_returns_flush_wal_error_and_wakes_suspended_waiters() {
             evs.borrow_mut().push(ev.clone());
             FaultAction::Continue
         });
-        reopened.close().expect("ro close");
+        reopened.close();
     }
     assert!(
         !ro_events
@@ -593,7 +625,7 @@ fn adapter_close_returns_flush_wal_error_and_wakes_suspended_waiters() {
         tx_done.send(waiting.seed()).expect("send");
     });
     assert!(rx_done.recv_timeout(Duration::from_millis(50)).is_err());
-    store2.close().expect("close suspended store");
+    store2.close();
     assert!(matches!(
         rx_done.recv_timeout(Duration::from_secs(5)).expect("recv"),
         Err(Error::Closed)
@@ -677,7 +709,7 @@ fn write_batch_and_compact_faults_preserve_acknowledged_state_and_tree_cache() {
         "injected Compact fault must return Err"
     );
 
-    store.close().expect("close");
+    store.close();
     drop(store);
 
     let reopened = Store::open(dir.path()).expect("reopen");
@@ -693,5 +725,5 @@ fn write_batch_and_compact_faults_preserve_acknowledged_state_and_tree_cache() {
     assert_eq!(core.get_tree_node(0).expect("node 0"), Some(node0));
     assert_eq!(core.get_tree_node(2).expect("node 2"), None);
     assert_eq!(core.get_head().expect("head").expect("some").length, 1);
-    reopened.close().expect("close reopened");
+    reopened.close();
 }

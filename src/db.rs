@@ -392,9 +392,11 @@ mod imp {
             } else {
                 12 * 1024 * 1024
             });
-            // Durable stores (`wal: true`) must sync SST/blob outputs, directory entries,
-            // and MANIFEST before unlinking superseded recovery files; limit relaxed ordering
-            // to explicit re-fetchable cache mode (`wal: false`).
+            // Match stock RocksDB (`env/io_posix.cc`, `PosixWritableFile::Sync`): durable stores
+            // (`wal: true`) sync flushed SST/blob outputs, closed WALs, directory entries, and
+            // MANIFEST (with `F_FULLFSYNC` on Apple, a few full syncs per 64 MiB flush on macOS)
+            // before unlinking superseded files. Keep relaxed ordering only for explicit
+            // re-fetchable cache mode (`wal: false`).
             db.set_sync_on_flush(wal);
             let cf_id = db
                 .cf_id(COLUMN_FAMILY)
