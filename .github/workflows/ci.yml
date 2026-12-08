@@ -39,5 +39,8 @@ jobs:
       - run: for d in tests/js fixtures/gen; do [ -f $d/package.json ] && (cd $d && npm ci); done; true
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --features fault-injection --all-targets -- -D warnings
       - run: cargo test -- --include-ignored
+      - run: cargo test --features fault-injection --test durability_boundaries
       - run: cargo test --no-default-features --features rocksdb-backend
+      - run: cargo test --no-default-features --features rocksdb-backend,fault-injection --test durability_boundaries

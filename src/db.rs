@@ -189,6 +189,8 @@ mod imp {
         }
 
         pub(crate) fn write_batch(&self, batch: Batch) -> Result<()> {
+            #[cfg(any(test, feature = "fault-injection"))]
+            crate::durability_hook::intercept(crate::durability_hook::BackendEvent::WriteBatch)?;
             let cf = self.cf()?;
             let mut rb = WriteBatch::default();
             for op in batch.ops {
@@ -204,12 +206,18 @@ mod imp {
         }
 
         pub(crate) fn flush_wal(&self, sync: bool) -> Result<()> {
+            #[cfg(any(test, feature = "fault-injection"))]
+            crate::durability_hook::intercept(crate::durability_hook::BackendEvent::FlushWal {
+                sync,
+            })?;
             self.db
                 .flush_wal(sync)
                 .map_err(|e| Error::Rocks(e.to_string()))
         }
 
         pub(crate) fn flush(&self) -> Result<()> {
+            #[cfg(any(test, feature = "fault-injection"))]
+            crate::durability_hook::intercept(crate::durability_hook::BackendEvent::Flush)?;
             let cf = self.cf()?;
             self.db
                 .flush_cf(cf)
@@ -217,6 +225,10 @@ mod imp {
         }
 
         pub(crate) fn compact(&self, relocate_blobs: bool) -> Result<()> {
+            #[cfg(any(test, feature = "fault-injection"))]
+            crate::durability_hook::intercept(crate::durability_hook::BackendEvent::Compact {
+                relocate_blobs,
+            })?;
             let cf = self.cf()?;
             self.db
                 .set_options_cf(
@@ -375,7 +387,7 @@ mod imp {
             // Match stock RocksDB's default (`use_fsync = false`, `WriteOptions::sync = false`):
             // routine cache flushes write through the OS page cache without per-flush
             // `F_FULLFSYNC` NVMe stalls; explicit `flush_wal(true)` on suspend/close still syncs.
-            db.set_sync_on_flush(false);
+            configure_sync_on_flush(&mut db, wal, false)?;
             let cf_id = db
                 .cf_id(COLUMN_FAMILY)
                 .map_err(|e| Error::Rocks(e.to_string()))?;
@@ -438,6 +450,8 @@ mod imp {
         }
 
         pub(crate) fn write_batch(&self, batch: Batch) -> Result<()> {
+            #[cfg(any(test, feature = "fault-injection"))]
+            crate::durability_hook::intercept(crate::durability_hook::BackendEvent::WriteBatch)?;
             let mut tb = WriteBatch::default();
             for op in batch.ops {
                 match op {
@@ -454,6 +468,10 @@ mod imp {
         }
 
         pub(crate) fn flush_wal(&self, sync: bool) -> Result<()> {
+            #[cfg(any(test, feature = "fault-injection"))]
+            crate::durability_hook::intercept(crate::durability_hook::BackendEvent::FlushWal {
+                sync,
+            })?;
             self.db
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
@@ -462,6 +480,8 @@ mod imp {
         }
 
         pub(crate) fn flush(&self) -> Result<()> {
+            #[cfg(any(test, feature = "fault-injection"))]
+            crate::durability_hook::intercept(crate::durability_hook::BackendEvent::Flush)?;
             self.db
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
@@ -470,6 +490,10 @@ mod imp {
         }
 
         pub(crate) fn compact(&self, relocate_blobs: bool) -> Result<()> {
+            #[cfg(any(test, feature = "fault-injection"))]
+            crate::durability_hook::intercept(crate::durability_hook::BackendEvent::Compact {
+                relocate_blobs,
+            })?;
             self.db
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
@@ -494,6 +518,16 @@ mod imp {
                 .set_blob_file_size(bytes);
             Ok(())
         }
+    }
+    fn configure_sync_on_flush(db: &mut Db, wal: bool, sync_on_flush: bool) -> Result<()> {
+        db.set_sync_on_flush(sync_on_flush);
+        #[cfg(any(test, feature = "fault-injection"))]
+        crate::durability_hook::intercept(
+            crate::durability_hook::BackendEvent::ConfigureSyncOnFlush { wal, sync_on_flush },
+        )?;
+        #[cfg(not(any(test, feature = "fault-injection")))]
+        let _ = wal;
+        Ok(())
     }
 }
 
