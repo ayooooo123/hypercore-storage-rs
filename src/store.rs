@@ -146,12 +146,28 @@ impl Store {
     /// path and the store still closes. Callers that need a fallible durable close must
     /// call [`Store::flush`] before calling `close`.
     pub fn close(&self) {
+        // Publish closed state, wake parked suspended callers, and cancel any in-flight
+        // compaction BEFORE waiting on `access_gate.write()`, so shutdown never deadlocks
+        // behind a long compaction.
+        self.inner.closed.store(true, Ordering::Release);
+        let _ = self.inner.closed_rx.send(true);
+        {
+            let _suspended = self
+                .inner
+                .suspended
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            self.inner.resumed.notify_all();
+        }
+        if let Some(db) = self.lock_db().as_ref().cloned() {
+            db.cancel_compaction();
+        }
+
         let _access = self
             .inner
             .access_gate
             .write()
             .unwrap_or_else(|poison| poison.into_inner());
-        self.inner.closed.store(true, Ordering::Release);
         let db = self.lock_db().take();
         if let Some(db) = db {
             if self.inner.wal
@@ -166,13 +182,6 @@ impl Store {
             }
             drop(db);
         }
-        let _ = self.inner.closed_rx.send(true);
-        let _suspended = self
-            .inner
-            .suspended
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        self.inner.resumed.notify_all();
     }
 
     /// A receiver that flips to `true` once [`Store::close`] has run.
@@ -219,6 +228,21 @@ impl Store {
         if self.inner.memory {
             return Ok(());
         }
+        if self.is_closed() {
+            return Err(Error::Closed);
+        }
+        // Fast path: an already-active store does not need to block on `access_gate.write()`
+        // behind in-flight reads or compactions.
+        {
+            let suspended = self
+                .inner
+                .suspended
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if !*suspended {
+                return Ok(());
+            }
+        }
         let _access = self
             .inner
             .access_gate
@@ -262,10 +286,13 @@ impl Store {
         if self.inner.read_only {
             return Err(Error::ReadOnly);
         }
-        let _access = self.access_gate()?;
         let _compact = self.inner.compact.lock().unwrap_or_else(|e| e.into_inner());
+        let _access = self.access_gate()?;
         let db = self.handle()?;
-        db.compact(relocate_blobs)
+        match db.compact(relocate_blobs) {
+            Err(_) if self.is_closed() => Err(Error::Closed),
+            res => res,
+        }
     }
 
     fn lock_db(&self) -> MutexGuard<'_, Option<Arc<Backend>>> {
@@ -1543,5 +1570,137 @@ mod tests {
         let _access = store.access_gate().unwrap();
         barrier.wait();
         first.join().unwrap();
+    }
+
+    #[test]
+    fn resume_on_active_store_returns_immediately_while_access_gate_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let holder_store = store.clone();
+        let holder = std::thread::spawn(move || {
+            let _access = holder_store.access_gate().unwrap();
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+
+        held_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("holder acquired access_gate");
+
+        let resume_store = store.clone();
+        let (res_tx, res_rx) = std::sync::mpsc::channel();
+        let resumer = std::thread::spawn(move || {
+            res_tx.send(resume_store.resume()).unwrap();
+        });
+
+        let resume_result = res_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("resume() on an already-active store must not block on access_gate.write()");
+        assert!(resume_result.is_ok(), "unexpected error: {resume_result:?}");
+
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        resumer.join().unwrap();
+    }
+
+    #[test]
+    fn concurrent_reads_and_ranges_proceed_during_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let core = store
+            .create_core(CreateCore {
+                key: [0x11; 32],
+                discovery_key: [0x22; 32],
+                ..Default::default()
+            })
+            .unwrap();
+        let block = Bytes::from(vec![0xABu8; 8 * 1024]);
+        for batch_idx in 0u64..4 {
+            let mut tx = core.write();
+            for i in batch_idx * 40..(batch_idx + 1) * 40 {
+                tx.put_block(i, block.clone());
+            }
+            core.flush(tx).unwrap();
+            store.flush().unwrap();
+        }
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let done = Arc::new(AtomicBool::new(false));
+        let compact_store = store.clone();
+        let compact_barrier = barrier.clone();
+        let compact_done = done.clone();
+        let compactor = std::thread::spawn(move || {
+            compact_barrier.wait();
+            for _ in 0..3 {
+                compact_store.compact(true).unwrap();
+            }
+            compact_done.store(true, Ordering::Release);
+        });
+
+        barrier.wait();
+        let mut reads = 0usize;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            assert_eq!(core.get_block(0).unwrap().as_ref(), Some(&block));
+            let rows = store.range(&[0u8], &[0xFFu8]).unwrap();
+            assert!(!rows.is_empty());
+            reads += 1;
+        }
+        compactor.join().unwrap();
+        assert!(reads > 0, "expected concurrent reads during compaction");
+    }
+
+    #[test]
+    fn close_interrupts_inflight_compaction_and_releases_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let core = store
+            .create_core(CreateCore {
+                key: [0x33; 32],
+                discovery_key: [0x44; 32],
+                ..Default::default()
+            })
+            .unwrap();
+        let block = Bytes::from(vec![0xCDu8; 16 * 1024]);
+        for batch_idx in 0u64..4 {
+            let mut tx = core.write();
+            for i in batch_idx * 64..(batch_idx + 1) * 64 {
+                tx.put_block(i, block.clone());
+            }
+            core.flush(tx).unwrap();
+            store.flush().unwrap();
+        }
+
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let compact_store = store.clone();
+        let compact_started = started.clone();
+        let compactor = std::thread::spawn(move || {
+            compact_started.wait();
+            let _ = compact_store.compact(true);
+        });
+
+        started.wait();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        let close_store = store.clone();
+        let closer = std::thread::spawn(move || {
+            close_store.close();
+            closed_tx.send(()).unwrap();
+        });
+
+        closed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("Store::close() must not deadlock behind compaction");
+        closer.join().unwrap();
+        compactor.join().unwrap();
+        drop(core);
+        drop(store);
+
+        // Lock was cleanly released and data remains readable after reopen.
+        let reopened = Store::open(dir.path()).unwrap();
+        let reopened_core = reopened.resume_core(&[0x44; 32]).unwrap().unwrap();
+        assert_eq!(reopened_core.get_block(0).unwrap().as_ref(), Some(&block));
     }
 }
