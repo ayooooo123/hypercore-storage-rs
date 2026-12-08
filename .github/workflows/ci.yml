@@ -49,14 +49,17 @@ jobs:
           node-version: 22
       - run: for d in tests/js fixtures/gen; do [ -f $d/package.json ] && (cd $d && npm ci); done; true
       - run: cargo fmt --check
-      - name: Verify fault-injection is not enabled in default/normal builds
+      - name: Verify fault-injection is not enabled in default/normal or build dependencies
         run: |
-          if cargo tree --edges normal -f "{p} [{f}]" | grep -F "fault-injection"; then
-            echo "ERROR: fault-injection feature must not be enabled in normal tinyrocks-backend builds"
+          set -euo pipefail
+          tree_tinyrocks="$(cargo tree --edges normal,build -f '{p} [{f}]')"
+          if printf '%s\n' "$tree_tinyrocks" | grep -F "fault-injection"; then
+            echo "ERROR: fault-injection feature must not be enabled in normal or build tinyrocks-backend dependencies"
             exit 1
           fi
-          if cargo tree --edges normal --no-default-features --features rocksdb-backend -f "{p} [{f}]" | grep -F "fault-injection"; then
-            echo "ERROR: fault-injection feature must not be enabled in normal rocksdb-backend builds"
+          tree_rocksdb="$(cargo tree --edges normal,build --no-default-features --features rocksdb-backend -f '{p} [{f}]')"
+          if printf '%s\n' "$tree_rocksdb" | grep -F "fault-injection"; then
+            echo "ERROR: fault-injection feature must not be enabled in normal or build rocksdb-backend dependencies"
             exit 1
           fi
       - run: cargo clippy --all-targets -- -D warnings
