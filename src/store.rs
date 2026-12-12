@@ -26,12 +26,14 @@ const TREE_LOCKS: usize = 32;
 fn tree_lock(pointer: u64) -> usize {
     (pointer % TREE_LOCKS as u64) as usize
 }
-/// Runtime durability policy. Disable the WAL only for re-fetchable caches.
-#[derive(Clone, Copy, Debug)]
+/// Runtime durability and column-family policy. Disable the WAL only for re-fetchable caches.
+#[derive(Clone, Debug)]
 pub struct StoreOptions {
     pub wal: bool,
     /// A fresh, process-local RocksDB filesystem; never writes cache files to disk.
     pub memory: bool,
+    /// Additional column families to open alongside the default Hypercore `corestore` family.
+    pub extra_column_families: Vec<String>,
 }
 
 impl Default for StoreOptions {
@@ -39,8 +41,29 @@ impl Default for StoreOptions {
         Self {
             wal: true,
             memory: false,
+            extra_column_families: Vec::new(),
         }
     }
+}
+
+/// Single write operation targeting an explicit column family.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CfWriteOp {
+    Put(Vec<u8>, Vec<u8>),
+    Delete(Vec<u8>),
+}
+
+fn normalize_extra_column_families(extra: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(extra.len());
+    for name in extra {
+        if name == "default" || name == db::COLUMN_FAMILY {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == &name) {
+            out.push(name);
+        }
+    }
+    out
 }
 
 /// A directory of cores in one RocksDB, in hypercore-storage's layout.
@@ -57,6 +80,7 @@ struct Inner {
     memory: bool,
     read_only: bool,
     wal: bool,
+    extra_column_families: Vec<String>,
     closed: AtomicBool,
     closed_rx: tokio::sync::watch::Sender<bool>,
     /// Database accesses hold it shared; suspend, resume and close hold it exclusively.
@@ -83,23 +107,26 @@ impl Store {
         }
         let db_path = dir.join("db");
         let wal = options.wal && !options.memory;
+        let extra_column_families = normalize_extra_column_families(options.extra_column_families);
         Self::from_db(
-            db::open(&db_path, false, options.memory, wal)?,
+            db::open(&db_path, false, options.memory, wal, &extra_column_families)?,
             db_path,
             options.memory,
             false,
             wal,
+            extra_column_families,
         )
     }
 
     pub fn open_read_only(dir: &Path) -> Result<Store> {
         let db_path = dir.join("db");
         Self::from_db(
-            db::open(&db_path, true, false, true)?,
+            db::open(&db_path, true, false, true, &[])?,
             db_path,
             false,
             true,
             true,
+            Vec::new(),
         )
     }
 
@@ -109,6 +136,7 @@ impl Store {
         memory: bool,
         read_only: bool,
         wal: bool,
+        extra_column_families: Vec<String>,
     ) -> Result<Store> {
         Ok(Store {
             inner: Arc::new(Inner {
@@ -117,6 +145,7 @@ impl Store {
                 memory,
                 read_only,
                 wal,
+                extra_column_families,
                 closed: AtomicBool::new(false),
                 closed_rx: tokio::sync::watch::channel(false).0,
                 access_gate: RwLock::new(()),
@@ -212,8 +241,13 @@ impl Store {
             return Ok(());
         }
         let db = self.handle()?;
-        db.flush_wal(true)?;
-        db.flush()?;
+        if !self.inner.read_only {
+            db.flush_wal(true)?;
+            db.flush()?;
+            for cf in &self.inner.extra_column_families {
+                db.cf_flush(cf)?;
+            }
+        }
         let closed_db = self.lock_db().take();
         *suspended = true;
         drop(db);
@@ -264,6 +298,7 @@ impl Store {
             self.inner.read_only,
             self.inner.memory,
             self.inner.wal,
+            &self.inner.extra_column_families,
         )?;
         *self.lock_db() = Some(Arc::new(db));
         *suspended = false;
@@ -282,6 +317,50 @@ impl Store {
     /// Flushes the memtable, as JS `storage.flush()` does.
     pub fn flush(&self) -> Result<()> {
         self.with_db(|db| db.flush())
+    }
+
+    // ---- extra column families -------------------------------------------
+
+    /// Reads a single key from `cf`.
+    pub fn cf_get(&self, cf: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.with_db(|db| db.cf_get(cf, key))
+    }
+
+    /// Writes a single key/value pair into `cf`.
+    pub fn cf_put(&self, cf: &str, key: &[u8], value: &[u8]) -> Result<()> {
+        if self.inner.read_only {
+            return Err(Error::ReadOnly);
+        }
+        self.with_db(|db| db.cf_put(cf, key, value))
+    }
+
+    /// Deletes a single key from `cf`.
+    pub fn cf_delete(&self, cf: &str, key: &[u8]) -> Result<()> {
+        if self.inner.read_only {
+            return Err(Error::ReadOnly);
+        }
+        self.with_db(|db| db.cf_delete(cf, key))
+    }
+
+    /// Atomically applies a batch of puts and deletes to `cf`.
+    pub fn cf_write_batch(&self, cf: &str, ops: &[CfWriteOp]) -> Result<()> {
+        if self.inner.read_only {
+            return Err(Error::ReadOnly);
+        }
+        self.with_db(|db| db.cf_write_batch(cf, ops))
+    }
+
+    /// Returns all `(key, value)` pairs in `cf` whose keys start with `prefix`, in ascending order.
+    pub fn cf_scan_prefix(&self, cf: &str, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.with_db(|db| db.cf_scan_prefix(cf, prefix))
+    }
+
+    /// Flushes the memtable of `cf` to disk.
+    pub fn cf_flush(&self, cf: &str) -> Result<()> {
+        if self.inner.read_only {
+            return Err(Error::ReadOnly);
+        }
+        self.with_db(|db| db.cf_flush(cf))
     }
 
     /// Rewrites the SSTs and `.blob` files now, as JS `coreStorage.compact(options)` does, so
@@ -1387,7 +1466,7 @@ mod tests {
             memory: true,
             ..Default::default()
         };
-        let store = Store::open_with_options(&path, options).unwrap();
+        let store = Store::open_with_options(&path, options.clone()).unwrap();
         let storage = store
             .create_core(CreateCore {
                 key: [1; 32],
@@ -1868,5 +1947,238 @@ mod tests {
                 Bytes::from(vec![(0x80 + index) as u8; 512 * 1024])
             );
         }
+    }
+
+    #[test]
+    fn extra_cf_put_get_delete_batch_prefix_scan_flush_and_suspend_resume() {
+        const LOCAL_CF: &str = "peartube/local-db";
+
+        let dir = tempfile::tempdir().unwrap();
+        let options = StoreOptions {
+            extra_column_families: vec![LOCAL_CF.to_string(), LOCAL_CF.to_string()],
+            ..Default::default()
+        };
+        let store = Store::open_with_options(dir.path(), options.clone()).unwrap();
+
+        // Missing key and unknown CF.
+        assert_eq!(store.cf_get(LOCAL_CF, b"missing").unwrap(), None);
+        assert!(store.cf_get("peartube/nonexistent", b"k").is_err());
+
+        // Single put, get, delete, and isolation from corestore CF.
+        store.cf_put(LOCAL_CF, b"meta:version", b"1").unwrap();
+        assert_eq!(
+            store.cf_get(LOCAL_CF, b"meta:version").unwrap().as_deref(),
+            Some(&b"1"[..])
+        );
+        assert_eq!(store.get(b"meta:version").unwrap(), None);
+
+        store.cf_delete(LOCAL_CF, b"meta:version").unwrap();
+        assert_eq!(store.cf_get(LOCAL_CF, b"meta:version").unwrap(), None);
+
+        // Atomic write batch with puts and deletes, plus empty batch no-op.
+        store.cf_write_batch(LOCAL_CF, &[]).unwrap();
+        store
+            .cf_write_batch(
+                LOCAL_CF,
+                &[
+                    CfWriteOp::Put(b"item:01".to_vec(), b"alpha".to_vec()),
+                    CfWriteOp::Put(b"item:02".to_vec(), b"beta".to_vec()),
+                    CfWriteOp::Put(b"item:03".to_vec(), b"gamma".to_vec()),
+                    CfWriteOp::Put(b"other:01".to_vec(), b"delta".to_vec()),
+                    CfWriteOp::Put(vec![0xff, 0xff, 0x01], b"high-a".to_vec()),
+                    CfWriteOp::Put(vec![0xff, 0xff, 0x02], b"high-b".to_vec()),
+                ],
+            )
+            .unwrap();
+        store
+            .cf_write_batch(
+                LOCAL_CF,
+                &[
+                    CfWriteOp::Delete(b"item:02".to_vec()),
+                    CfWriteOp::Put(b"item:04".to_vec(), b"epsilon".to_vec()),
+                ],
+            )
+            .unwrap();
+
+        // Prefix scans: normal prefix, 0xFF boundary prefix, non-matching prefix, empty prefix.
+        assert_eq!(
+            store.cf_scan_prefix(LOCAL_CF, b"item:").unwrap(),
+            vec![
+                (b"item:01".to_vec(), b"alpha".to_vec()),
+                (b"item:03".to_vec(), b"gamma".to_vec()),
+                (b"item:04".to_vec(), b"epsilon".to_vec()),
+            ]
+        );
+        assert_eq!(
+            store.cf_scan_prefix(LOCAL_CF, &[0xff, 0xff]).unwrap(),
+            vec![
+                (vec![0xff, 0xff, 0x01], b"high-a".to_vec()),
+                (vec![0xff, 0xff, 0x02], b"high-b".to_vec()),
+            ]
+        );
+        assert!(store.cf_scan_prefix(LOCAL_CF, b"nope:").unwrap().is_empty());
+        assert_eq!(store.cf_scan_prefix(LOCAL_CF, b"").unwrap().len(), 6);
+
+        // Flush extra CF and verify data survives suspend/resume.
+        store.cf_flush(LOCAL_CF).unwrap();
+        store.cf_put(LOCAL_CF, b"item:05", b"zeta").unwrap();
+        store.suspend().unwrap();
+        store.resume().unwrap();
+
+        assert_eq!(
+            store.cf_get(LOCAL_CF, b"item:01").unwrap().as_deref(),
+            Some(&b"alpha"[..])
+        );
+        assert_eq!(
+            store.cf_get(LOCAL_CF, b"item:05").unwrap().as_deref(),
+            Some(&b"zeta"[..])
+        );
+        store.cf_put(LOCAL_CF, b"item:06", b"eta").unwrap();
+        store.close();
+        drop(store);
+
+        // Reopen RW and verify flushed + WAL-persisted rows remain intact.
+        let reopened = Store::open_with_options(dir.path(), options).unwrap();
+        assert_eq!(
+            reopened.cf_scan_prefix(LOCAL_CF, b"item:").unwrap(),
+            vec![
+                (b"item:01".to_vec(), b"alpha".to_vec()),
+                (b"item:03".to_vec(), b"gamma".to_vec()),
+                (b"item:04".to_vec(), b"epsilon".to_vec()),
+                (b"item:05".to_vec(), b"zeta".to_vec()),
+                (b"item:06".to_vec(), b"eta".to_vec()),
+            ]
+        );
+        reopened.close();
+        drop(reopened);
+
+        // Reopen read-only: reads and prefix scans work, writes are rejected with ReadOnly.
+        let ro = Store::open_read_only(dir.path()).unwrap();
+        assert_eq!(
+            ro.cf_get(LOCAL_CF, b"item:06").unwrap().as_deref(),
+            Some(&b"eta"[..])
+        );
+        assert_eq!(ro.cf_scan_prefix(LOCAL_CF, b"other:").unwrap().len(), 1);
+        assert!(matches!(
+            ro.cf_put(LOCAL_CF, b"k", b"v"),
+            Err(Error::ReadOnly)
+        ));
+        assert!(matches!(ro.cf_delete(LOCAL_CF, b"k"), Err(Error::ReadOnly)));
+        assert!(matches!(
+            ro.cf_write_batch(LOCAL_CF, &[]),
+            Err(Error::ReadOnly)
+        ));
+        assert!(matches!(ro.cf_flush(LOCAL_CF), Err(Error::ReadOnly)));
+        ro.close();
+    }
+
+    #[test]
+    fn reopening_existing_store_with_extra_cf_preserves_hypercore_blocks() {
+        const LOCAL_CF: &str = "peartube/local-db";
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = [0x42; 32];
+        let discovery_key = [0x24; 32];
+        let small_block = Bytes::from_static(b"existing-hypercore-inline-block");
+        let large_block = Bytes::from(vec![0xABu8; 64 * 1024]);
+        let wal_block = Bytes::from_static(b"existing-hypercore-wal-block");
+
+        // 1. Create a legacy store with NO extra column families, flush blocks, and leave one in WAL.
+        let legacy = Store::open(dir.path()).unwrap();
+        let core = legacy
+            .create_core(CreateCore {
+                key,
+                discovery_key,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut tx = core.write();
+        tx.put_block(0, small_block.clone());
+        tx.put_block(1, large_block.clone());
+        core.flush(tx).unwrap();
+        legacy.flush().unwrap();
+
+        let mut wal_tx = core.write();
+        wal_tx.put_block(2, wal_block.clone());
+        core.flush(wal_tx).unwrap();
+        legacy.close();
+        drop(core);
+        drop(legacy);
+
+        let existing_blobs: Vec<PathBuf> = {
+            let mut files: Vec<_> = std::fs::read_dir(dir.path().join("db"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "blob"))
+                .collect();
+            files.sort();
+            files
+        };
+
+        // 2. Reopen the SAME existing DB with `extra_column_families: ["peartube/local-db"]`.
+        let store = Store::open_with_options(
+            dir.path(),
+            StoreOptions {
+                extra_column_families: vec![LOCAL_CF.to_string()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // All pre-existing Hypercore blocks must be completely intact and blob files untouched.
+        let resumed = store.resume_core(&discovery_key).unwrap().unwrap();
+        assert_eq!(resumed.get_block(0).unwrap(), Some(small_block.clone()));
+        assert_eq!(resumed.get_block(1).unwrap(), Some(large_block.clone()));
+        assert_eq!(resumed.get_block(2).unwrap(), Some(wal_block.clone()));
+
+        // Read/write/scan/flush cleanly on the newly added extra CF.
+        assert_eq!(store.cf_get(LOCAL_CF, b"k1").unwrap(), None);
+        store.cf_put(LOCAL_CF, b"ns:a", b"one").unwrap();
+        store
+            .cf_write_batch(
+                LOCAL_CF,
+                &[
+                    CfWriteOp::Put(b"ns:b".to_vec(), b"two".to_vec()),
+                    CfWriteOp::Put(b"ns:c".to_vec(), b"three".to_vec()),
+                ],
+            )
+            .unwrap();
+        store.cf_flush(LOCAL_CF).unwrap();
+        assert_eq!(
+            store.cf_scan_prefix(LOCAL_CF, b"ns:").unwrap(),
+            vec![
+                (b"ns:a".to_vec(), b"one".to_vec()),
+                (b"ns:b".to_vec(), b"two".to_vec()),
+                (b"ns:c".to_vec(), b"three".to_vec()),
+            ]
+        );
+
+        // Existing Hypercore blob files were not rewritten.
+        for blob in &existing_blobs {
+            assert!(
+                blob.exists(),
+                "existing blob file {} must remain untouched",
+                blob.display()
+            );
+        }
+        assert_eq!(resumed.get_block(0).unwrap(), Some(small_block.clone()));
+        assert_eq!(resumed.get_block(1).unwrap(), Some(large_block.clone()));
+        assert_eq!(resumed.get_block(2).unwrap(), Some(wal_block.clone()));
+
+        store.close();
+        drop(resumed);
+        drop(store);
+
+        // 3. Reopen without extra_column_families and verify existing Hypercore + extra CF coexist.
+        let plain = Store::open(dir.path()).unwrap();
+        let plain_core = plain.resume_core(&discovery_key).unwrap().unwrap();
+        assert_eq!(plain_core.get_block(0).unwrap(), Some(small_block));
+        assert_eq!(plain_core.get_block(1).unwrap(), Some(large_block));
+        assert_eq!(plain_core.get_block(2).unwrap(), Some(wal_block));
+        assert_eq!(
+            plain.cf_get(LOCAL_CF, b"ns:b").unwrap().as_deref(),
+            Some(&b"two"[..])
+        );
+        plain.close();
     }
 }

@@ -42,7 +42,9 @@ pub use rows::{
     Alias, Auth, Core, CoreGroup, CoreHead, GroupKey, GroupRow, Hints, Info, KeyPair, Session,
     StoreHead,
 };
-pub use store::{CoreStorage, CoreTx, CreateCore, InfoOptions, STORE_VERSION, Store, StoreOptions};
+pub use store::{
+    CfWriteOp, CoreStorage, CoreTx, CreateCore, InfoOptions, STORE_VERSION, Store, StoreOptions,
+};
 
 /// Anything a store operation can fail with.
 #[derive(Debug)]
