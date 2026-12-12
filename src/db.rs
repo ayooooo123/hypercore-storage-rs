@@ -225,6 +225,27 @@ mod imp {
         }
 
         pub(crate) fn compact(&self, relocate_blobs: bool) -> Result<()> {
+            self.compact_range_opt(None, None, relocate_blobs)
+        }
+
+        pub(crate) fn compact_range(
+            &self,
+            start: &[u8],
+            end: &[u8],
+            relocate_blobs: bool,
+        ) -> Result<()> {
+            if start > end {
+                return Ok(());
+            }
+            self.compact_range_opt(Some(start), Some(end), relocate_blobs)
+        }
+
+        fn compact_range_opt(
+            &self,
+            start: Option<&[u8]>,
+            end: Option<&[u8]>,
+            relocate_blobs: bool,
+        ) -> Result<()> {
             #[cfg(any(test, feature = "fault-injection"))]
             crate::durability_hook::intercept(crate::durability_hook::BackendEvent::Compact {
                 relocate_blobs,
@@ -249,8 +270,7 @@ mod imp {
             } else {
                 BottommostLevelCompaction::Skip
             });
-            self.db
-                .compact_range_cf_opt(cf, None::<&[u8]>, None::<&[u8]>, &options);
+            self.db.compact_range_cf_opt(cf, start, end, &options);
             if !relocate_blobs {
                 let size = self
                     .db
@@ -267,8 +287,7 @@ mod imp {
                         .set_options_cf(cf, &[("blob_garbage_collection_age_cutoff", "1.0")])
                         .map_err(|e| Error::Rocks(e.to_string()))?;
                     options.set_bottommost_level_compaction(BottommostLevelCompaction::Force);
-                    self.db
-                        .compact_range_cf_opt(cf, None::<&[u8]>, None::<&[u8]>, &options);
+                    self.db.compact_range_cf_opt(cf, start, end, &options);
                 }
             }
             self.db
@@ -483,6 +502,24 @@ mod imp {
             })?;
             self.db
                 .compact_cf(COLUMN_FAMILY, relocate_blobs)
+                .map_err(|e| Error::Rocks(e.to_string()))
+        }
+
+        pub(crate) fn compact_range(
+            &self,
+            start: &[u8],
+            end: &[u8],
+            relocate_blobs: bool,
+        ) -> Result<()> {
+            if start > end {
+                return Ok(());
+            }
+            #[cfg(any(test, feature = "fault-injection"))]
+            crate::durability_hook::intercept(crate::durability_hook::BackendEvent::Compact {
+                relocate_blobs,
+            })?;
+            self.db
+                .compact_range_cf(COLUMN_FAMILY, Some(start), Some(end), relocate_blobs)
                 .map_err(|e| Error::Rocks(e.to_string()))
         }
 
