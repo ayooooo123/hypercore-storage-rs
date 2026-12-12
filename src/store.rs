@@ -271,6 +271,14 @@ impl Store {
         Ok(())
     }
 
+    /// Flushes the WAL buffer to disk, optionally syncing it.
+    pub fn flush_wal(&self, sync: bool) -> Result<()> {
+        if self.inner.read_only {
+            return Err(Error::ReadOnly);
+        }
+        self.with_db(|db| db.flush_wal(sync))
+    }
+
     /// Flushes the memtable, as JS `storage.flush()` does.
     pub fn flush(&self) -> Result<()> {
         self.with_db(|db| db.flush())
@@ -293,6 +301,41 @@ impl Store {
             Err(_) if self.is_closed() => Err(Error::Closed),
             res => res,
         }
+    }
+
+    /// Compacts only the SSTs overlapping inclusive key bounds `[start, end]`, reclaiming
+    /// tombstoned keys and dead blobs in that range without rewriting unrelated ranges.
+    pub fn compact_range(&self, start: &[u8], end: &[u8], relocate_blobs: bool) -> Result<()> {
+        if self.inner.read_only {
+            return Err(Error::ReadOnly);
+        }
+        if start > end {
+            return Ok(());
+        }
+        let _compact = self.inner.compact.lock().unwrap_or_else(|e| e.into_inner());
+        let _access = self.access_gate()?;
+        let db = self.handle()?;
+        match db.compact_range(start, end, relocate_blobs) {
+            Err(_) if self.is_closed() => Err(Error::Closed),
+            res => res,
+        }
+    }
+
+    /// Compacts only the block key range `[block(data_pointer, start_block), block(data_pointer, end_block)]`
+    /// for one core, reclaiming cleared blocks without disturbing unrelated cores.
+    pub fn compact_core_blocks(
+        &self,
+        data_pointer: u64,
+        start_block: u64,
+        end_block: u64,
+        relocate_blobs: bool,
+    ) -> Result<()> {
+        if start_block > end_block {
+            return Ok(());
+        }
+        let start = keys::data_block(data_pointer, start_block);
+        let end = keys::data_block(data_pointer, end_block);
+        self.compact_range(&start, &end, relocate_blobs)
     }
 
     fn lock_db(&self) -> MutexGuard<'_, Option<Arc<Backend>>> {
@@ -1163,6 +1206,17 @@ impl CoreStorage {
         }
         self.store.apply_ops(tx.ops)
     }
+
+    /// Compacts only the block key range `[start_block, end_block]` for this core.
+    pub fn compact_blocks(
+        &self,
+        start_block: u64,
+        end_block: u64,
+        relocate_blobs: bool,
+    ) -> Result<()> {
+        self.store
+            .compact_core_blocks(self.data_pointer, start_block, end_block, relocate_blobs)
+    }
 }
 
 enum Op {
@@ -1702,5 +1756,117 @@ mod tests {
         let reopened = Store::open(dir.path()).unwrap();
         let reopened_core = reopened.resume_core(&[0x44; 32]).unwrap().unwrap();
         assert_eq!(reopened_core.get_block(0).unwrap().as_ref(), Some(&block));
+    }
+
+    #[test]
+    fn compact_core_blocks_reclaims_target_core_without_disturbing_other_core() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .with_db(|db| db.set_test_blob_file_size(4_194_304))
+            .unwrap();
+
+        let core_a = store
+            .create_core(CreateCore {
+                key: [0x11; 32],
+                discovery_key: [0x12; 32],
+                ..Default::default()
+            })
+            .unwrap();
+        let core_b = store
+            .create_core(CreateCore {
+                key: [0x21; 32],
+                discovery_key: [0x22; 32],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let blobs = || {
+            let mut files: Vec<_> = std::fs::read_dir(dir.path().join("db"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "blob"))
+                .collect();
+            files.sort();
+            files
+        };
+
+        // Write 4 MiB of blocks to core A and flush into its own SST/blob files.
+        let mut tx_a = core_a.write();
+        for index in 0u64..8 {
+            tx_a.put_block(index, Bytes::from(vec![(0x10 + index) as u8; 512 * 1024]));
+        }
+        core_a.flush(tx_a).unwrap();
+        store.flush().unwrap();
+        let blobs_after_a = blobs();
+        assert!(
+            !blobs_after_a.is_empty(),
+            "expected blob file(s) for core A"
+        );
+
+        // Write 4 MiB of blocks to core B and flush into distinct SST/blob files.
+        let mut tx_b = core_b.write();
+        for index in 0u64..8 {
+            tx_b.put_block(index, Bytes::from(vec![(0x80 + index) as u8; 512 * 1024]));
+        }
+        core_b.flush(tx_b).unwrap();
+        store.flush().unwrap();
+        let blobs_after_b = blobs();
+        let core_b_blobs: Vec<_> = blobs_after_b
+            .iter()
+            .filter(|p| !blobs_after_a.contains(p))
+            .cloned()
+            .collect();
+        assert!(
+            !core_b_blobs.is_empty(),
+            "expected distinct blob file(s) for core B"
+        );
+
+        let before_bytes: u64 = blobs_after_b
+            .iter()
+            .map(|p| p.metadata().unwrap().len())
+            .sum();
+
+        // Clear all blocks of core A and run targeted block-range compaction for core A only.
+        let mut del = core_a.write();
+        del.delete_block_range(0, 8);
+        core_a.flush(del).unwrap();
+        store.flush().unwrap();
+
+        store
+            .compact_core_blocks(core_a.data_pointer(), 0, 8, true)
+            .unwrap();
+
+        let after_blobs = blobs();
+        let after_bytes: u64 = after_blobs
+            .iter()
+            .map(|p| p.metadata().unwrap().len())
+            .sum();
+
+        assert!(
+            after_bytes < before_bytes * 3 / 4,
+            "core A's cleared blocks must be reclaimed (before={before_bytes}, after={after_bytes})"
+        );
+        for b_blob in &core_b_blobs {
+            assert!(
+                after_blobs.contains(b_blob),
+                "core B blob file {} must remain untouched after compacting core A",
+                b_blob.display()
+            );
+        }
+
+        // Inverted range is a fast no-op.
+        store
+            .compact_core_blocks(core_a.data_pointer(), 8, 0, true)
+            .unwrap();
+        assert_eq!(blobs(), after_blobs);
+
+        for index in 0u64..8 {
+            assert!(core_a.get_block(index).unwrap().is_none());
+            assert_eq!(
+                core_b.get_block(index).unwrap().unwrap(),
+                Bytes::from(vec![(0x80 + index) as u8; 512 * 1024])
+            );
+        }
     }
 }
