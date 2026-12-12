@@ -9,6 +9,19 @@ use crate::Result;
 /// The single non-default column family (`index.js:13`).
 pub const COLUMN_FAMILY: &str = "corestore";
 
+/// Exclusive upper bound for all keys starting with `prefix`, or `None` when
+/// `prefix` is empty or consists solely of `0xFF` bytes.
+fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut upper = prefix.to_vec();
+    while let Some(last) = upper.pop() {
+        if last < u8::MAX {
+            upper.push(last + 1);
+            return Some(upper);
+        }
+    }
+    None
+}
+
 /// Backend-agnostic write batch operations for the `corestore` column family.
 #[derive(Default)]
 pub(crate) struct Batch {
@@ -52,7 +65,8 @@ mod imp {
         IteratorMode, Options, ReadOptions, WriteBatch, WriteBufferManager, WriteOptions,
     };
 
-    use super::{Batch, BatchOp, COLUMN_FAMILY};
+    use super::{Batch, BatchOp, COLUMN_FAMILY, prefix_upper_bound};
+    use crate::store::CfWriteOp;
     use crate::{Error, Result};
 
     const MIB: usize = 1024 * 1024;
@@ -103,7 +117,13 @@ mod imp {
     }
 
     impl Backend {
-        pub(crate) fn open(path: &Path, read_only: bool, memory: bool, wal: bool) -> Result<Self> {
+        pub(crate) fn open(
+            path: &Path,
+            read_only: bool,
+            memory: bool,
+            wal: bool,
+            extra_cfs: &[String],
+        ) -> Result<Self> {
             let mut options = Options::default();
             if memory {
                 let env = rocksdb::Env::mem_env().map_err(|e| Error::Rocks(e.to_string()))?;
@@ -115,16 +135,31 @@ mod imp {
             options.set_max_background_jobs(if cfg!(target_os = "macos") { 4 } else { 3 });
             options.set_max_file_opening_threads(2);
             options.set_write_buffer_manager(&WRITE_BUFFERS);
+            let mut cf_names = vec![COLUMN_FAMILY.to_string()];
+            if !memory
+                && path.join("CURRENT").exists()
+                && let Ok(existing) = DB::list_cf(&options, path)
+            {
+                for name in existing {
+                    if name != "default" && !cf_names.iter().any(|c| c == &name) {
+                        cf_names.push(name);
+                    }
+                }
+            }
+            for name in extra_cfs {
+                if name != "default" && !cf_names.iter().any(|c| c == name) {
+                    cf_names.push(name.clone());
+                }
+            }
+            let cf_descriptors: Vec<(String, Options)> = cf_names
+                .into_iter()
+                .map(|name| (name, column_family()))
+                .collect();
             let db = if read_only {
-                DB::open_cf_with_opts_for_read_only(
-                    &options,
-                    path,
-                    [(COLUMN_FAMILY, column_family())],
-                    false,
-                )
+                DB::open_cf_with_opts_for_read_only(&options, path, cf_descriptors, false)
             } else {
                 options.create_missing_column_families(true);
-                DB::open_cf_with_opts(&options, path, [(COLUMN_FAMILY, column_family())])
+                DB::open_cf_with_opts(&options, path, cf_descriptors)
             }
             .map_err(|e| Error::Rocks(e.to_string()))?;
             let mut write_options = WriteOptions::default();
@@ -136,6 +171,93 @@ mod imp {
             self.db
                 .cf_handle(COLUMN_FAMILY)
                 .ok_or_else(|| Error::Corrupt("missing corestore column family".into()))
+        }
+
+        fn cf_handle(&self, cf: &str) -> Result<&rocksdb::ColumnFamily> {
+            self.db
+                .cf_handle(cf)
+                .ok_or_else(|| Error::Rocks(format!("column family {cf:?} not found")))
+        }
+
+        pub(crate) fn cf_get(&self, cf: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
+            let handle = self.cf_handle(cf)?;
+            self.db
+                .get_cf(handle, key)
+                .map_err(|e| Error::Rocks(e.to_string()))
+        }
+
+        pub(crate) fn cf_put(&self, cf: &str, key: &[u8], value: &[u8]) -> Result<()> {
+            #[cfg(any(test, feature = "fault-injection"))]
+            crate::durability_hook::intercept(crate::durability_hook::BackendEvent::WriteBatch)?;
+            let handle = self.cf_handle(cf)?;
+            let mut rb = WriteBatch::default();
+            rb.put_cf(handle, key, value);
+            self.db
+                .write_opt(rb, &self.write_options)
+                .map_err(|e| Error::Rocks(e.to_string()))
+        }
+
+        pub(crate) fn cf_delete(&self, cf: &str, key: &[u8]) -> Result<()> {
+            #[cfg(any(test, feature = "fault-injection"))]
+            crate::durability_hook::intercept(crate::durability_hook::BackendEvent::WriteBatch)?;
+            let handle = self.cf_handle(cf)?;
+            let mut rb = WriteBatch::default();
+            rb.delete_cf(handle, key);
+            self.db
+                .write_opt(rb, &self.write_options)
+                .map_err(|e| Error::Rocks(e.to_string()))
+        }
+
+        pub(crate) fn cf_write_batch(&self, cf: &str, ops: &[CfWriteOp]) -> Result<()> {
+            let handle = self.cf_handle(cf)?;
+            if ops.is_empty() {
+                return Ok(());
+            }
+            #[cfg(any(test, feature = "fault-injection"))]
+            crate::durability_hook::intercept(crate::durability_hook::BackendEvent::WriteBatch)?;
+            let mut rb = WriteBatch::default();
+            for op in ops {
+                match op {
+                    CfWriteOp::Put(k, v) => rb.put_cf(handle, k, v),
+                    CfWriteOp::Delete(k) => rb.delete_cf(handle, k),
+                }
+            }
+            self.db
+                .write_opt(rb, &self.write_options)
+                .map_err(|e| Error::Rocks(e.to_string()))
+        }
+
+        pub(crate) fn cf_scan_prefix(
+            &self,
+            cf: &str,
+            prefix: &[u8],
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            let handle = self.cf_handle(cf)?;
+            let mut options = ReadOptions::default();
+            if !prefix.is_empty() {
+                options.set_iterate_lower_bound(prefix.to_vec());
+            }
+            if let Some(upper) = prefix_upper_bound(prefix) {
+                options.set_iterate_upper_bound(upper);
+            }
+            let mut out = Vec::new();
+            for item in self
+                .db
+                .iterator_cf_opt(handle, options, IteratorMode::Start)
+            {
+                let (k, v) = item.map_err(|e| Error::Rocks(e.to_string()))?;
+                out.push((k.to_vec(), v.to_vec()));
+            }
+            Ok(out)
+        }
+
+        pub(crate) fn cf_flush(&self, cf: &str) -> Result<()> {
+            #[cfg(any(test, feature = "fault-injection"))]
+            crate::durability_hook::intercept(crate::durability_hook::BackendEvent::Flush)?;
+            let handle = self.cf_handle(cf)?;
+            self.db
+                .flush_cf(handle)
+                .map_err(|e| Error::Rocks(e.to_string()))
         }
 
         pub(crate) fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -381,7 +503,8 @@ mod imp {
 
     use tinyrocks::{Db, ScanDirection, WriteBatch};
 
-    use super::{Batch, BatchOp, COLUMN_FAMILY};
+    use super::{Batch, BatchOp, COLUMN_FAMILY, prefix_upper_bound};
+    use crate::store::CfWriteOp;
     use crate::{Error, Result};
 
     pub(crate) struct Backend {
@@ -391,15 +514,29 @@ mod imp {
     }
 
     impl Backend {
-        pub(crate) fn open(path: &Path, read_only: bool, memory: bool, wal: bool) -> Result<Self> {
+        pub(crate) fn open(
+            path: &Path,
+            read_only: bool,
+            memory: bool,
+            wal: bool,
+            extra_cfs: &[String],
+        ) -> Result<Self> {
+            let mut cf_names: Vec<&str> = Vec::with_capacity(1 + extra_cfs.len());
+            cf_names.push(COLUMN_FAMILY);
+            for name in extra_cfs {
+                let name = name.as_str();
+                if name != "default" && !cf_names.contains(&name) {
+                    cf_names.push(name);
+                }
+            }
             let db = if memory {
                 // Match rust-rocksdb MemEnv behavior (creates empty directory, writes no files).
                 std::fs::create_dir_all(path)?;
-                Db::open_memory(&[COLUMN_FAMILY]).map_err(|e| Error::Rocks(e.to_string()))?
+                Db::open_memory(&cf_names).map_err(|e| Error::Rocks(e.to_string()))?
             } else if read_only {
                 Db::open_read_only(path).map_err(|e| Error::Rocks(e.to_string()))?
             } else {
-                Db::open_rw(path, &[COLUMN_FAMILY]).map_err(|e| Error::Rocks(e.to_string()))?
+                Db::open_rw(path, &cf_names).map_err(|e| Error::Rocks(e.to_string()))?
             };
             db.set_write_buffer_size(if cfg!(target_os = "macos") {
                 64 * 1024 * 1024
@@ -420,6 +557,73 @@ mod imp {
                 cf_id,
                 disable_wal: !wal,
             })
+        }
+
+        pub(crate) fn cf_get(&self, cf: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
+            self.db
+                .get_cf(cf, key)
+                .map_err(|e| Error::Rocks(e.to_string()))
+        }
+
+        pub(crate) fn cf_put(&self, cf: &str, key: &[u8], value: &[u8]) -> Result<()> {
+            #[cfg(any(test, feature = "fault-injection"))]
+            crate::durability_hook::intercept(crate::durability_hook::BackendEvent::WriteBatch)?;
+            let cf_id = self.db.cf_id(cf).map_err(|e| Error::Rocks(e.to_string()))?;
+            let mut tb = WriteBatch::default();
+            tb.put_cf(cf_id, key, value);
+            self.db
+                .write_batch(&tb, self.disable_wal)
+                .map_err(|e| Error::Rocks(e.to_string()))
+        }
+
+        pub(crate) fn cf_delete(&self, cf: &str, key: &[u8]) -> Result<()> {
+            #[cfg(any(test, feature = "fault-injection"))]
+            crate::durability_hook::intercept(crate::durability_hook::BackendEvent::WriteBatch)?;
+            let cf_id = self.db.cf_id(cf).map_err(|e| Error::Rocks(e.to_string()))?;
+            let mut tb = WriteBatch::default();
+            tb.delete_cf(cf_id, key);
+            self.db
+                .write_batch(&tb, self.disable_wal)
+                .map_err(|e| Error::Rocks(e.to_string()))
+        }
+
+        pub(crate) fn cf_write_batch(&self, cf: &str, ops: &[CfWriteOp]) -> Result<()> {
+            let cf_id = self.db.cf_id(cf).map_err(|e| Error::Rocks(e.to_string()))?;
+            if ops.is_empty() {
+                return Ok(());
+            }
+            #[cfg(any(test, feature = "fault-injection"))]
+            crate::durability_hook::intercept(crate::durability_hook::BackendEvent::WriteBatch)?;
+            let mut tb = WriteBatch::default();
+            for op in ops {
+                match op {
+                    CfWriteOp::Put(k, v) => tb.put_cf(cf_id, k, v),
+                    CfWriteOp::Delete(k) => tb.delete_cf(cf_id, k),
+                }
+            }
+            self.db
+                .write_batch(&tb, self.disable_wal)
+                .map_err(|e| Error::Rocks(e.to_string()))
+        }
+
+        pub(crate) fn cf_scan_prefix(
+            &self,
+            cf: &str,
+            prefix: &[u8],
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            let lower = (!prefix.is_empty()).then_some(prefix);
+            let upper = prefix_upper_bound(prefix);
+            self.db
+                .scan_cf(cf, lower, upper.as_deref(), ScanDirection::Forward)
+                .map_err(|e| Error::Rocks(e.to_string()))
+        }
+
+        pub(crate) fn cf_flush(&self, cf: &str) -> Result<()> {
+            #[cfg(any(test, feature = "fault-injection"))]
+            crate::durability_hook::intercept(crate::durability_hook::BackendEvent::Flush)?;
+            self.db
+                .flush_cf(cf)
+                .map_err(|e| Error::Rocks(e.to_string()))
         }
 
         pub(crate) fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -544,8 +748,14 @@ mod imp {
 
 pub(crate) use imp::Backend;
 
-pub(crate) fn open(path: &Path, read_only: bool, memory: bool, wal: bool) -> Result<Backend> {
-    Backend::open(path, read_only, memory, wal)
+pub(crate) fn open(
+    path: &Path,
+    read_only: bool,
+    memory: bool,
+    wal: bool,
+    extra_cfs: &[String],
+) -> Result<Backend> {
+    Backend::open(path, read_only, memory, wal, extra_cfs)
 }
 
 #[cfg(test)]
@@ -555,7 +765,7 @@ mod tests {
     #[test]
     fn default_compaction_does_not_rewrite_live_blobs() {
         let dir = tempfile::tempdir().unwrap();
-        let db = open(dir.path(), false, false, true).unwrap();
+        let db = open(dir.path(), false, false, true, &[]).unwrap();
         let value = vec![0x5a; 512 * 1024];
         for batch_idx in 0u64..8 {
             let mut b = Batch::default();
@@ -589,7 +799,7 @@ mod tests {
         let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
         let value = vec![0x5a; 512 * 1024];
         for dir in &dirs {
-            let db = open(dir.path(), false, false, true).unwrap();
+            let db = open(dir.path(), false, false, true, &[]).unwrap();
             for i in 0u64..48 {
                 let mut b = Batch::default();
                 b.put(i.to_be_bytes(), value.clone());
@@ -597,7 +807,7 @@ mod tests {
             }
             db.flush().unwrap();
             drop(db);
-            let db = open(dir.path(), true, false, true).unwrap();
+            let db = open(dir.path(), true, false, true, &[]).unwrap();
             for i in 0u64..48 {
                 assert_eq!(db.get(&i.to_be_bytes()).unwrap().unwrap(), value);
             }
@@ -608,8 +818,8 @@ mod tests {
     fn oversized_atomic_batch_does_not_stall_another_store() {
         let writer_dir = tempfile::tempdir().unwrap();
         let reader_dir = tempfile::tempdir().unwrap();
-        let writer = open(writer_dir.path(), false, false, true).unwrap();
-        let reader = open(reader_dir.path(), false, false, true).unwrap();
+        let writer = open(writer_dir.path(), false, false, true, &[]).unwrap();
+        let reader = open(reader_dir.path(), false, false, true, &[]).unwrap();
         let value = vec![0x5a; 512 * 1024];
         let mut batch = Batch::default();
         for i in 0u64..96 {
@@ -659,7 +869,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sst_count = 60u64;
         {
-            let db = open(dir.path(), false, false, true).unwrap();
+            let db = open(dir.path(), false, false, true, &[]).unwrap();
             db.set_test_blob_file_size(256 * 1024 * 1024).unwrap();
             for sst in 0..sst_count {
                 let mut b = Batch::default();
@@ -723,7 +933,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sst_count = 60u64;
         {
-            let db = open(dir.path(), false, false, true).unwrap();
+            let db = open(dir.path(), false, false, true, &[]).unwrap();
             for sst in 0..sst_count {
                 let mut b = Batch::default();
                 for i in 0u64..16 {
@@ -734,7 +944,7 @@ mod tests {
                 db.flush().unwrap();
             }
         }
-        let db = open(dir.path(), true, false, true).unwrap();
+        let db = open(dir.path(), true, false, true, &[]).unwrap();
         for sst in 0..sst_count {
             let key = format!("multi-{sst:03}-key-001");
             assert_eq!(
