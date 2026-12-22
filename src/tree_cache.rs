@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use compact_encoding::hypercore::Node;
+use crate::core_types::Node;
 
 const CAPACITY: usize = 32768;
 const NONE: usize = usize::MAX;

@@ -20,6 +20,7 @@
 
 #![forbid(unsafe_code)]
 
+mod core_types;
 mod db;
 #[cfg(any(test, feature = "fault-injection"))]
 pub mod durability_hook;
@@ -36,7 +37,7 @@ pub mod flat;
 pub mod keys;
 pub mod rows;
 
-pub use compact_encoding::hypercore::{HashAlgo, Manifest, Node, Prologue, SignatureAlgo, Signer};
+pub use core_types::{HashAlgo, Manifest, Node, Prologue, SignatureAlgo, Signer};
 pub use db::COLUMN_FAMILY;
 pub use rows::{
     Alias, Auth, Core, CoreGroup, CoreHead, GroupKey, GroupRow, Hints, Info, KeyPair, Session,

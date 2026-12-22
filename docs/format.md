@@ -80,7 +80,7 @@ except the version byte inside `@corestore/head`:
   flags, `timestamp` (fixed eight bytes, epoch milliseconds).
 * `@core/hints` — `contiguousLength`, `remoteContiguousLength`, `recovering`.
 * `@core/tree-node` — `{ index, size, hash }`, byte-identical to
-  `compact_encoding::hypercore::Node`.
+  `hypercore_storage::Node`.
 * `@core/dependency` — `{ dataPointer, length }` for named sessions.
 * bitfield pages — 4096 bytes, bit `i` is bit `i % 8` of byte `i / 8`.
 * blocks — the stored bytes; ciphertext with an 8-byte padding prefix when the

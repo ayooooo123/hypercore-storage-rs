@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
+use crate::core_types::{Manifest, Node};
 use bytes::Bytes;
-use compact_encoding::hypercore::Node;
 use compact_encoding::{Reader, Writer};
 
 use crate::db::{self, Backend, Batch};
@@ -963,7 +963,7 @@ impl Store {
 pub struct CreateCore {
     pub key: [u8; 32],
     pub discovery_key: [u8; 32],
-    pub manifest: Option<compact_encoding::hypercore::Manifest>,
+    pub manifest: Option<Manifest>,
     pub key_pair: Option<crate::rows::KeyPair>,
     pub encryption_key: Option<Bytes>,
     pub alias: Option<Alias>,
