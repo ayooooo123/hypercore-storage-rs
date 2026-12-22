@@ -305,6 +305,7 @@ mod tinyrocks_real_io {
             StoreOptions {
                 wal: false,
                 memory: false,
+                extra_column_families: Vec::new(),
             },
         )
         .expect("open cache store");
