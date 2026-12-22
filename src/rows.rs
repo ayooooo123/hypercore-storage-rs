@@ -5,8 +5,8 @@
 
 use std::fmt;
 
+use crate::core_types::{Manifest, Node};
 use bytes::Bytes;
-use compact_encoding::hypercore::{Manifest, Node};
 use compact_encoding::{Codec, Reader, Writer};
 
 use crate::encoding::{core as core_schema, corestore as store_schema};
