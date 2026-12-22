@@ -530,3 +530,88 @@ fn close_wakes_suspended_access_with_closed() {
     ));
     reader.join().unwrap();
 }
+
+#[test]
+fn memory_store_creates_no_directories_and_roundtrips_blocks() {
+    let parent = tempdir().unwrap();
+    let nonexistent = parent.path().join("must-not-be-created").join("nested");
+
+    // 1. Store::open_with_options with a nonexistent path creates no directory.
+    let store = Store::open_with_options(
+        &nonexistent,
+        hypercore_storage::StoreOptions {
+            wal: false,
+            memory: true,
+        },
+    )
+    .unwrap();
+    assert!(
+        !parent.path().join("must-not-be-created").exists(),
+        "memory store must not create directories on disk"
+    );
+
+    let core = store
+        .create_core(CreateCore {
+            key: [11; 32],
+            discovery_key: [12; 32],
+            ..Default::default()
+        })
+        .unwrap();
+    let mut tx = core.write();
+    tx.put_block(0, Bytes::from_static(b"in-memory-block"));
+    core.flush(tx).unwrap();
+    store.sync_wal().unwrap();
+    assert_eq!(
+        core.get_block(0).unwrap().as_deref(),
+        Some(b"in-memory-block".as_slice())
+    );
+    store.close();
+
+    // 2. Store::open_memory() works with empty path and touches nothing on disk.
+    let mem = Store::open_memory().unwrap();
+    mem.set_seed([9; 32]).unwrap();
+    assert_eq!(mem.seed().unwrap(), Some([9; 32]));
+    mem.sync_wal().unwrap();
+    mem.close();
+    assert!(
+        !std::path::Path::new("db").exists(),
+        "Store::open_memory must not create ./db"
+    );
+}
+
+#[test]
+fn sync_wal_persists_writes_and_rejects_read_only() {
+    let dir = tempdir().unwrap();
+    let dk = [21; 32];
+    {
+        let store = Store::open(dir.path()).unwrap();
+        let core = store
+            .create_core(CreateCore {
+                key: [20; 32],
+                discovery_key: dk,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut tx = core.write();
+        tx.put_block(0, Bytes::from_static(b"synced-via-wal"));
+        core.flush(tx).unwrap();
+        store.sync_wal().unwrap();
+        store.flush_wal(false).unwrap();
+    }
+
+    let ro = Store::open_read_only(dir.path()).unwrap();
+    assert!(matches!(
+        ro.sync_wal(),
+        Err(hypercore_storage::Error::ReadOnly)
+    ));
+    assert!(matches!(
+        ro.flush_wal(false),
+        Err(hypercore_storage::Error::ReadOnly)
+    ));
+    let core = ro.resume_core(&dk).unwrap().unwrap();
+    assert_eq!(
+        core.get_block(0).unwrap().as_deref(),
+        Some(b"synced-via-wal".as_slice())
+    );
+    ro.close();
+}
