@@ -1895,4 +1895,50 @@ mod tests {
             );
         }
     }
+
+    /// The cleared block sits alone in its own SST and blob file, so only a range that reaches
+    /// `end_block` can reclaim it.
+    #[test]
+    fn compact_blocks_includes_the_end_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let core = store
+            .create_core(CreateCore {
+                key: [0x11; 32],
+                discovery_key: [0x12; 32],
+                ..Default::default()
+            })
+            .unwrap();
+        store.flush().unwrap();
+
+        let mut put = core.write();
+        put.put_block(7, Bytes::from(vec![0x5a; 2 * 1024 * 1024]));
+        core.flush(put).unwrap();
+        store.flush().unwrap();
+
+        let mut del = core.write();
+        del.delete_block_range(7, 8);
+        core.flush(del).unwrap();
+        store.flush().unwrap();
+
+        let blob_bytes = || -> u64 {
+            std::fs::read_dir(dir.path().join("db"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "blob"))
+                .map(|path| path.metadata().unwrap().len())
+                .sum()
+        };
+        let before = blob_bytes();
+        assert!(
+            before >= 2 * 1024 * 1024,
+            "expected a blob file for block 7"
+        );
+
+        core.compact_blocks(0, 6, true).unwrap();
+        assert_eq!(blob_bytes(), before, "block 7 is outside [0, 6]");
+
+        core.compact_blocks(0, 7, true).unwrap();
+        assert_eq!(blob_bytes(), 0, "block 7 is the inclusive end of [0, 7]");
+    }
 }
