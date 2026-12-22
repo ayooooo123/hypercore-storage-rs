@@ -36,7 +36,7 @@ pub mod flat;
 pub mod keys;
 pub mod rows;
 
-pub use compact_encoding::hypercore::{Manifest, Node};
+pub use compact_encoding::hypercore::{HashAlgo, Manifest, Node, Prologue, SignatureAlgo, Signer};
 pub use db::COLUMN_FAMILY;
 pub use rows::{
     Alias, Auth, Core, CoreGroup, CoreHead, GroupKey, GroupRow, Hints, Info, KeyPair, Session,
