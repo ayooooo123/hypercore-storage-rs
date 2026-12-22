@@ -72,10 +72,12 @@ The JS handoff and crash interop suites live in [`hypercore-rs`](../hypercore-rs
 
 Append and read of 1 GiB of 512 KiB blocks through `hypercore::Core` on an `aarch64` Mac (`cargo run --release --example storage_bench -- <dir> 1024`, from `../hypercore-rs`):
 
-- **Append:** 1.6–2.3 s for 1024 MiB → **440–630 MiB/s** (including BLAKE2b hashing and signing every batch; cold first run: 283 MiB/s)
+- **Append:** 1.6–2.3 s for 1024 MiB → **440–630 MiB/s** (including BLAKE2b hashing and signing every batch)
 - **Read back:** 180–490 ms → **2.1–5.6 GiB/s** from the page cache
 
-On a paced 256 MiB ingest (512 KiB values, 20 ms between 8-block bursts, 3 arm64 Mac runs), tuning the mobile/shared cache reduced peak memtables from 76 MiB to 12 MiB and max RSS from 102–126 MiB to 43–53 MiB (table readers grew from 7.6 KiB to 37.9 KiB).
+Six runs, no `sync` in between; the spread is other builds on the same machine. The first, cold run wrote at 283 MiB/s.
+
+For a paced 256 MiB ingest (512 KiB values, 20 ms between eight-block bursts), three local arm64 Mac runs reduced peak memtables from 76 MiB to 12 MiB and maximum RSS from 102–126 MiB to 43–53 MiB (measured under the 8 MiB shared cache budget vs the 32 MiB/DB RocksDB default; smaller flushes produced more table readers, 7.6 KiB → 37.9 KiB in that workload).
 
 ## Documentation
 
