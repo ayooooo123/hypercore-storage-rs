@@ -77,6 +77,17 @@ impl Store {
         Self::open_with_options(dir, StoreOptions::default())
     }
 
+    /// Creates a process-local in-memory store without touching the filesystem.
+    pub fn open_memory() -> Result<Store> {
+        Self::open_with_options(
+            Path::new(""),
+            StoreOptions {
+                wal: false,
+                memory: true,
+            },
+        )
+    }
+
     pub fn open_with_options(dir: &Path, options: StoreOptions) -> Result<Store> {
         if !options.memory {
             std::fs::create_dir_all(dir)?;
@@ -269,6 +280,24 @@ impl Store {
         *suspended = false;
         self.inner.resumed.notify_all();
         Ok(())
+    }
+
+    /// Flushes the WAL buffer to disk, optionally syncing it (`fdatasync`/`F_FULLFSYNC`).
+    /// No-op on in-memory or `wal: false` stores.
+    pub fn flush_wal(&self, sync: bool) -> Result<()> {
+        if self.inner.read_only {
+            return Err(Error::ReadOnly);
+        }
+        if self.inner.memory || !self.inner.wal {
+            return Ok(());
+        }
+        self.with_db(|db| db.flush_wal(sync))
+    }
+
+    /// Flushes and syncs the WAL to durable storage without flushing the memtable to an SST.
+    /// Equivalent to [`Store::flush_wal(true)`](Store::flush_wal).
+    pub fn sync_wal(&self) -> Result<()> {
+        self.flush_wal(true)
     }
 
     /// Flushes the memtable, as JS `storage.flush()` does.
@@ -1362,14 +1391,19 @@ mod tests {
         );
         assert!(storage.get_block(0).unwrap().is_none());
         assert!(storage.get_block(31).unwrap().is_some());
-        // rust-rocksdb creates the empty directory before passing the path to MemEnv.
-        assert_eq!(std::fs::read_dir(path.join("db")).unwrap().count(), 0);
+        assert!(
+            !path.exists(),
+            "in-memory store must not create directories on disk"
+        );
         store.close();
         drop(storage);
         drop(store);
         let reopened = Store::open_with_options(&path, options).unwrap();
         assert!(reopened.cores().unwrap().is_empty());
-        assert_eq!(std::fs::read_dir(path.join("db")).unwrap().count(), 0);
+        assert!(
+            !path.exists(),
+            "reopening an in-memory store must not create directories on disk"
+        );
     }
 
     #[test]

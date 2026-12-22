@@ -727,3 +727,58 @@ fn write_batch_and_compact_faults_preserve_acknowledged_state_and_tree_cache() {
     assert_eq!(core.get_head().expect("head").expect("some").length, 1);
     reopened.close();
 }
+
+#[test]
+fn store_sync_wal_invokes_flush_wal_and_propagates_fault() {
+    let dir = tempdir().expect("tempdir");
+    let store = Store::open(dir.path()).expect("open");
+    store.set_seed([33; 32]).expect("set_seed");
+
+    let events: Rc<RefCell<Vec<BackendEvent>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let evs = Rc::clone(&events);
+        let _guard = install_hook(move |ev| {
+            evs.borrow_mut().push(ev.clone());
+            FaultAction::Continue
+        });
+        store.sync_wal().expect("sync_wal");
+    }
+    assert!(
+        events
+            .borrow()
+            .contains(&BackendEvent::FlushWal { sync: true }),
+        "Store::sync_wal must invoke BackendEvent::FlushWal {{ sync: true }}"
+    );
+
+    let err = {
+        let _guard = install_hook(|ev| {
+            if matches!(ev, BackendEvent::FlushWal { sync: true }) {
+                return FaultAction::Fail;
+            }
+            FaultAction::Continue
+        });
+        store.sync_wal()
+    };
+    assert!(
+        err.is_err(),
+        "Store::sync_wal must propagate FlushWal errors"
+    );
+
+    // Memory store is a clean no-op and does not invoke backend flush_wal.
+    let mem = Store::open_memory().expect("open_memory");
+    let mem_events: Rc<RefCell<Vec<BackendEvent>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let evs = Rc::clone(&mem_events);
+        let _guard = install_hook(move |ev| {
+            evs.borrow_mut().push(ev.clone());
+            FaultAction::Continue
+        });
+        mem.sync_wal().expect("memory sync_wal");
+    }
+    assert!(
+        mem_events.borrow().is_empty(),
+        "memory Store::sync_wal must be a no-op"
+    );
+    mem.close();
+    store.close();
+}
