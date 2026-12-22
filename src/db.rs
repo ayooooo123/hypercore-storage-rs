@@ -115,6 +115,16 @@ mod imp {
             options.set_max_background_jobs(if cfg!(target_os = "macos") { 4 } else { 3 });
             options.set_max_file_opening_threads(2);
             options.set_write_buffer_manager(&WRITE_BUFFERS);
+            // rust-rocksdb creates `path` on the real disk even for a MemEnv, and C++ MemEnv
+            // rejects relative paths (`Not implemented: GetAbsolutePath`). Each MemEnv is its
+            // own filesystem, so pass an existing absolute directory.
+            let mem_path;
+            let path = if memory {
+                mem_path = std::env::temp_dir();
+                mem_path.as_path()
+            } else {
+                path
+            };
             let db = if read_only {
                 DB::open_cf_with_opts_for_read_only(
                     &options,
@@ -393,8 +403,6 @@ mod imp {
     impl Backend {
         pub(crate) fn open(path: &Path, read_only: bool, memory: bool, wal: bool) -> Result<Self> {
             let db = if memory {
-                // Match rust-rocksdb MemEnv behavior (creates empty directory, writes no files).
-                std::fs::create_dir_all(path)?;
                 Db::open_memory(&[COLUMN_FAMILY]).map_err(|e| Error::Rocks(e.to_string()))?
             } else if read_only {
                 Db::open_read_only(path).map_err(|e| Error::Rocks(e.to_string()))?
