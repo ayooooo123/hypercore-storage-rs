@@ -448,7 +448,12 @@ mod imp {
             options.set_max_file_opening_threads(2);
             options.set_write_buffer_manager(&WRITE_BUFFERS);
             options.enable_statistics();
-            let db = DB::open_cf_with_opts(&options, path, [(COLUMN_FAMILY, column_family())])
+            // Keep the reopened 60-SST fixture deterministic: without this,
+            // background compaction can move L0 files between passes and
+            // change which filter/index blocks are pinned in the block cache.
+            let mut cf_options = column_family();
+            cf_options.set_disable_auto_compactions(true);
+            let db = DB::open_cf_with_opts(&options, path, [(COLUMN_FAMILY, cf_options)])
                 .map_err(|e| Error::Rocks(e.to_string()))?;
             Ok((db, options))
         }
@@ -891,6 +896,11 @@ mod tests {
         }
         let (db, opts) = imp::Backend::open_with_stats(dir.path()).unwrap();
         let cf = db.cf_handle(COLUMN_FAMILY).unwrap();
+        let l0_files = db
+            .property_int_value_cf(cf, "rocksdb.num-files-at-level0")
+            .unwrap()
+            .unwrap_or(0);
+        assert_eq!(l0_files, sst_count, "expected 60 L0 SSTs after reopen");
         // Warm all 60 table readers and their filter/index blocks.
         for sst in 0..sst_count {
             let key = format!("sst-{sst:03}-key-0001");
@@ -903,8 +913,8 @@ mod tests {
             opts.get_ticker_count(rocksdb::statistics::Ticker::BlockCacheFilterMiss);
         let index_miss_before =
             opts.get_ticker_count(rocksdb::statistics::Ticker::BlockCacheIndexMiss);
-        let filter_hit_before =
-            opts.get_ticker_count(rocksdb::statistics::Ticker::BlockCacheFilterHit);
+        let bloom_true_positive_before =
+            opts.get_ticker_count(rocksdb::statistics::Ticker::BloomFilterFullTruePositive);
         // Reverse pass over a different key in every SST: an LRU table/block
         // cache smaller than 60 SSTs evicts entries and causes misses here.
         for sst in (0..sst_count).rev() {
@@ -918,8 +928,8 @@ mod tests {
             opts.get_ticker_count(rocksdb::statistics::Ticker::BlockCacheFilterMiss);
         let index_miss_after =
             opts.get_ticker_count(rocksdb::statistics::Ticker::BlockCacheIndexMiss);
-        let filter_hit_after =
-            opts.get_ticker_count(rocksdb::statistics::Ticker::BlockCacheFilterHit);
+        let bloom_true_positive_after =
+            opts.get_ticker_count(rocksdb::statistics::Ticker::BloomFilterFullTruePositive);
         if !cfg!(any(target_os = "android", target_os = "ios")) {
             assert_eq!(
                 filter_miss_after, filter_miss_before,
@@ -930,8 +940,8 @@ mod tests {
                 "60-SST reverse lookup pass thrashed index blocks out of cache"
             );
             assert!(
-                filter_hit_after > filter_hit_before,
-                "expected filter cache hits on second pass"
+                bloom_true_positive_after > bloom_true_positive_before,
+                "expected Bloom filter checks on second pass"
             );
         }
     }
