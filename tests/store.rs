@@ -542,6 +542,7 @@ fn memory_store_creates_no_directories_and_roundtrips_blocks() {
         hypercore_storage::StoreOptions {
             wal: false,
             memory: true,
+            extra_column_families: Vec::new(),
         },
     )
     .unwrap();
